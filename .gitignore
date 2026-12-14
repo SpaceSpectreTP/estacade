@@ -3,6 +3,8 @@ dist/
 data/
 research/
 RECHERCHE.md
+__pycache__/
+*.pyc
 .DS_Store
 *.log
 scratch/
