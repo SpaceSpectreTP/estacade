@@ -7,6 +7,9 @@ import {
   evaluateDay,
   evaluateQuayAtTimestamp,
   findNextCrossing,
+  formatDeltaFromHw,
+  getNoEstacadeAdvice,
+  getTomorrowFirstCrossing,
 } from '../src/engine/quay/evaluate';
 import { getWindowExtrema } from '../src/engine/tide/window';
 import { addCalendarDays, parisDateTimeToUnix } from '../src/engine/time/paris';
@@ -51,6 +54,58 @@ describe('quay classification rules & invariants', () => {
     expect(cRet.roscoffEvalTs).toBe(cRet.arrival.ts);
     expect(cRet.arrival.ts - cRet.departure.ts).toBe(15 * 60);
     expect(cRet.leaveOldPortByTs).toBeNull();
+    // Vieux Port arrival equals boat arrival when no estacade walk
+    expect(cRet.vieuxPortArrivalMinLabel).toBe('08:00');
+    expect(cRet.vieuxPortArrivalMaxLabel).toBe('08:00');
+
+    // At 16:00 from Batz on Dec 14 -> arrival 16:15 Estacade -> Vieux Port arrival ~16:25!
+    const cRetEst = retDay.crossings.find((c) => c.departure.timeLabel === '16:00')!;
+    expect(cRetEst.status).toBe('estacade');
+    expect(cRetEst.vieuxPortArrivalMinLabel).toBe('16:25');
+    expect(cRetEst.vieuxPortArrivalMaxLabel).toBe('16:25');
+
+    // At 18:00 from Batz on Dec 14 -> arrival 18:15 Limite -> range 18:15..18:25!
+    const cRetLim = retDay.crossings.find((c) => c.departure.timeLabel === '18:00')!;
+    expect(cRetLim.status).toBe('limite');
+    expect(cRetLim.vieuxPortArrivalMinLabel).toBe('18:15');
+    expect(cRetLim.vieuxPortArrivalMaxLabel).toBe('18:25');
+
+    // Delta arithmetic consistency: displayed HW time and deltaFromHwMin never disagree by 1 min
+    expect(cEstacade.nearestHwTimeLabel).toBe('21:08');
+    expect(formatDeltaFromHw(cEstacade.deltaFromHwMin)).toBe('PM − 5h38');
+    for (const c of [...outDay.crossings, ...retDay.crossings]) {
+      expect(c.roscoffEvalTs - c.nearestHwTs).toBe(c.deltaFromHwMin * 60);
+    }
+  });
+
+  it('computes comparative no-estacade advice, tomorrow preview, and out-of-period tide windows', () => {
+    // Mon Dec 14 15:05 Roscoff -> Batz: next boat 15:30 Estacade, next Vieux Port is 18:30
+    const outDay = evaluateDay('2026-12-14', 'roscoff-to-batz');
+    const now1505 = parisDateTimeToUnix('2026-12-14', '15:05');
+    const nextOut = findNextCrossing(outDay.crossings, now1505);
+    const adviceOut = getNoEstacadeAdvice(outDay.crossings, nextOut, now1505);
+    expect(adviceOut.kind).toBe('later-vieux-port');
+    expect(adviceOut.crossing?.departure.timeLabel).toBe('18:30');
+
+    // Mon Dec 14 15:35 Batz -> Roscoff: 16:00 & 17:00 Estacade, 18:00 Limite -> only-uncertain
+    const retDay = evaluateDay('2026-12-14', 'batz-to-roscoff');
+    const now1535 = parisDateTimeToUnix('2026-12-14', '15:35');
+    const nextRet = findNextCrossing(retDay.crossings, now1535);
+    const adviceRet = getNoEstacadeAdvice(retDay.crossings, nextRet, now1535);
+    expect(adviceRet.kind).toBe('only-uncertain');
+    expect(adviceRet.crossing?.departure.timeLabel).toBe('18:00');
+
+    // Evening preview for tomorrow (Dec 15)
+    const tomorrow = getTomorrowFirstCrossing('2026-12-14', 'roscoff-to-batz');
+    expect(tomorrow?.date).toBe('2026-12-15');
+    expect(tomorrow?.crossing.departure.timeLabel).toBe('08:30');
+    expect(tomorrow?.crossing.status).toBe('vieux-port');
+
+    // April 10, 2027 (outside verified schedule) still returns Vieux Port tidal windows!
+    const aprilDay = evaluateDay('2027-04-10', 'roscoff-to-batz');
+    expect(aprilDay.inVerifiedPeriod).toBe(false);
+    expect(aprilDay.vieuxPortWindows.length).toBeGreaterThanOrEqual(1);
+    expect(aprilDay.extrema.length).toBeGreaterThanOrEqual(3);
   });
 
   it('handles midnight-straddling High Water cleanly (Dec 19 2026 PM ~00:48)', () => {

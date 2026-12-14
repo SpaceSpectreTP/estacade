@@ -10,6 +10,10 @@ export const ROSCOFF_BATZ_CONFIG: RouteConfig = {
     bookingUrl: 'https://www.vedettes-ile-de-batz.com/',
     phone: '07 62 61 12 12',
   },
+  mapsUrl: {
+    vieuxPort: 'https://www.google.com/maps/search/?api=1&query=48.7277,-3.9817',
+    estacade: 'https://www.google.com/maps/search/?api=1&query=48.7320,-3.9815',
+  },
   timezone: 'Europe/Paris',
   crossingMin: 15,
   boardMarginMin: 5,

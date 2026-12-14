@@ -3,6 +3,7 @@ import { resolveDaySchedule } from '../schedule/winter';
 import { predictHeight, ROSCOFF_MODEL, type HarmonicModel } from '../tide/harmonic';
 import { findNearestHighWater, getWindowExtrema } from '../tide/window';
 import {
+  addCalendarDays,
   formatParisTime,
   getParisDayBounds,
   parisDateTimeToUnix,
@@ -12,9 +13,11 @@ import type {
   DaySummary,
   Direction,
   EvaluatedCrossing,
+  NoEstacadeAdvice,
   QuayId,
   QuayRule,
   QuayStatus,
+  QuayWindowSummary,
   RibbonSegment,
   RouteConfig,
 } from '../types';
@@ -64,7 +67,10 @@ export function evaluateQuayAtTimestamp(
   } else {
     hw = findNearestHighWater(evalTs, model);
   }
-  const deltaFromHwMin = (evalTs - hw.ts) / 60;
+
+  // Round HW to the nearest whole minute so displayed HW time and deltaFromHwMin never disagree by 1 min
+  const roundedHwTs = Math.round(hw.ts / 60) * 60;
+  const deltaFromHwMin = Math.round((evalTs - roundedHwTs) / 60);
   const status = classifyDeltaFromHw(deltaFromHwMin, config.rule);
   const confidence: ConfidenceLevel = status === 'limite' ? 'uncertain' : 'estimated';
   const waterHeightMeters = predictHeight(evalTs, model);
@@ -73,7 +79,7 @@ export function evaluateQuayAtTimestamp(
     status,
     confidence,
     deltaFromHwMin,
-    nearestHwTs: hw.ts,
+    nearestHwTs: roundedHwTs,
     nearestHwHeight: hw.height,
     nearestHwCoeff: hw.coeff ?? 70,
     waterHeightMeters,
@@ -85,9 +91,8 @@ export function buildDayRibbon(
   dateStr: string,
   config: RouteConfig = ROSCOFF_BATZ_CONFIG,
   model: HarmonicModel = ROSCOFF_MODEL,
-): { segments: RibbonSegment[]; durationMin: number } {
+): { segments: RibbonSegment[]; durationMin: number; startTs: number } {
   const { startTs, endTs, durationMin } = getParisDayBounds(dateStr);
-  // Precompute all HWs in [startTs - 8h, endTs + 8h] once for speed
   const extrema = getWindowExtrema(startTs - 8 * 3600, endTs + 8 * 3600, model);
   const hws = extrema.filter((e) => e.type === 'PM');
 
@@ -102,7 +107,8 @@ export function buildDayRibbon(
         bestDist = dist;
       }
     }
-    return classifyDeltaFromHw((t - nearest.ts) / 60, config.rule);
+    const roundedHwTs = Math.round(nearest.ts / 60) * 60;
+    return classifyDeltaFromHw(Math.round((t - roundedHwTs) / 60), config.rule);
   };
 
   const segments: RibbonSegment[] = [];
@@ -117,7 +123,31 @@ export function buildDayRibbon(
     }
   }
   segments.push({ startMin: curStart, endMin: durationMin, status: curStatus });
-  return { segments, durationMin };
+  return { segments, durationMin, startTs };
+}
+
+/** Round a UTC timestamp to the nearest 5-minute mark for human-friendly window labels (e.g. ~18h10). */
+function formatApproxWindowTime(tsSec: number): string {
+  const rounded = Math.round(tsSec / 300) * 300;
+  return formatParisTime(rounded);
+}
+
+/** Extract plain-French Vieux Port windows across the day (nominal ±3h boundaries around HW). */
+export function extractVieuxPortWindows(
+  segments: RibbonSegment[],
+  dayStartTs: number,
+  durationMin: number,
+): QuayWindowSummary[] {
+  return segments
+    .filter((s) => s.status === 'vieux-port' && s.endMin - s.startMin >= 15)
+    .map((s) => ({
+      status: 'vieux-port' as const,
+      startLabel: s.startMin === 0 ? '00:00' : formatApproxWindowTime(dayStartTs + s.startMin * 60),
+      endLabel:
+        s.endMin >= durationMin
+          ? '24:00'
+          : formatApproxWindowTime(dayStartTs + s.endMin * 60),
+    }));
 }
 
 export function evaluateDay(
@@ -129,12 +159,19 @@ export function evaluateDay(
   const { startTs, endTs } = getParisDayBounds(dateStr);
   const schedule = resolveDaySchedule(dateStr, direction, config);
   const paddedExtrema = getWindowExtrema(startTs - 8 * 3600, endTs + 8 * 3600, model);
-  const extrema = paddedExtrema.filter((e) => e.ts >= startTs && e.ts < endTs);
+  const extrema = paddedExtrema
+    .filter((e) => e.ts >= startTs && e.ts < endTs)
+    .map((e) => ({ ...e, ts: Math.round(e.ts / 60) * 60 }));
   const paddedHws = paddedExtrema.filter((e) => e.type === 'PM');
   const coeffs = extrema.filter((e) => e.type === 'PM' && e.coeff !== undefined).map((e) => e.coeff!);
   const maxCoeff = coeffs.length > 0 ? Math.max(...coeffs) : null;
   const hasSpringTideWarning = maxCoeff !== null && maxCoeff >= config.springTideWarningCoeff;
-  const { segments: ribbonSegments, durationMin: dayDurationMin } = buildDayRibbon(dateStr, config, model);
+  const { segments: ribbonSegments, durationMin: dayDurationMin } = buildDayRibbon(
+    dateStr,
+    config,
+    model,
+  );
+  const vieuxPortWindows = extractVieuxPortWindows(ribbonSegments, startTs, dayDurationMin);
 
   const crossings: EvaluatedCrossing[] = schedule.departures.map((dep) => {
     const depTs = parisDateTimeToUnix(dateStr, dep.time);
@@ -147,11 +184,29 @@ export function evaluateDay(
         ? config.quays.vieuxPort.extraWalkMin
         : config.quays.estacade.extraWalkMin;
 
-    // For Roscoff -> Batz, give concrete leave-old-port time (extra walk + boarding margin)
     const leaveOldPortByTs =
       direction === 'roscoff-to-batz'
         ? depTs - (extraWalkMin + config.boardMarginMin) * 60
         : null;
+
+    // For Batz -> Roscoff, compute real arrival time AT THE VIEUX PORT (including 10 min walk when estacade)
+    let vieuxPortArrivalMinLabel: string | null = null;
+    let vieuxPortArrivalMaxLabel: string | null = null;
+    if (direction === 'batz-to-roscoff') {
+      if (q.status === 'vieux-port') {
+        vieuxPortArrivalMinLabel = formatParisTime(arrTs);
+        vieuxPortArrivalMaxLabel = formatParisTime(arrTs);
+      } else if (q.status === 'estacade') {
+        const walkedTs = arrTs + config.quays.estacade.extraWalkMin * 60;
+        vieuxPortArrivalMinLabel = formatParisTime(walkedTs);
+        vieuxPortArrivalMaxLabel = formatParisTime(walkedTs);
+      } else {
+        vieuxPortArrivalMinLabel = formatParisTime(arrTs);
+        vieuxPortArrivalMaxLabel = formatParisTime(
+          arrTs + config.quays.estacade.extraWalkMin * 60,
+        );
+      }
+    }
 
     return {
       id: `${dateStr}_${direction}_${dep.time}`,
@@ -184,6 +239,8 @@ export function evaluateDay(
       waterHeightMeters: q.waterHeightMeters,
       leaveOldPortByTs,
       leaveOldPortByLabel: leaveOldPortByTs !== null ? formatParisTime(leaveOldPortByTs) : null,
+      vieuxPortArrivalMinLabel,
+      vieuxPortArrivalMaxLabel,
       extraWalkMin,
       cancelled: dep.cancelled,
       cancelReason: dep.cancelReason,
@@ -202,6 +259,7 @@ export function evaluateDay(
     maxCoeff,
     hasSpringTideWarning,
     ribbonSegments,
+    vieuxPortWindows,
     crossings,
     exceptionNote: schedule.exceptionNote,
   };
@@ -218,6 +276,47 @@ export function findNextCrossing(
     }
   }
   return null;
+}
+
+/**
+ * Answer the #1 planning question: "Can I take another boat today to avoid the long estacade?"
+ */
+export function getNoEstacadeAdvice(
+  crossings: EvaluatedCrossing[],
+  referenceCrossing: EvaluatedCrossing | null,
+  fromTsSec: number,
+): NoEstacadeAdvice {
+  if (referenceCrossing && referenceCrossing.status === 'vieux-port') {
+    return { kind: 'already-vieux-port', crossing: referenceCrossing };
+  }
+  const upcoming = crossings.filter((c) => !c.cancelled && c.departure.ts >= fromTsSec);
+  const laterVp = upcoming.find(
+    (c) => c.status === 'vieux-port' && c.id !== referenceCrossing?.id,
+  );
+  if (laterVp) {
+    return { kind: 'later-vieux-port', crossing: laterVp };
+  }
+  const laterLimite = upcoming.find(
+    (c) => c.status === 'limite' && c.id !== referenceCrossing?.id,
+  );
+  if (laterLimite) {
+    return { kind: 'only-uncertain', crossing: laterLimite };
+  }
+  return { kind: 'none-today', crossing: null };
+}
+
+/** Preview tomorrow's first active crossing (used in the evening when today's last boat has left). */
+export function getTomorrowFirstCrossing(
+  todayDateStr: string,
+  direction: Direction,
+  config: RouteConfig = ROSCOFF_BATZ_CONFIG,
+  model: HarmonicModel = ROSCOFF_MODEL,
+): { date: string; crossing: EvaluatedCrossing } | null {
+  const tomorrow = addCalendarDays(todayDateStr, 1);
+  const day = evaluateDay(tomorrow, direction, config, model);
+  if (!day.inVerifiedPeriod) return null;
+  const first = day.crossings.find((c) => !c.cancelled) ?? null;
+  return first ? { date: tomorrow, crossing: first } : null;
 }
 
 /** Format signed minutes from High Water as e.g. "PM − 2h15" or "PM + 0h42". */
@@ -238,8 +337,8 @@ export function buildFeedbackMessage(crossing: EvaluatedCrossing, observedQuay: 
     crossing.status === 'vieux-port'
       ? 'Vieux Port'
       : crossing.status === 'estacade'
-        ? 'Estacade'
-        : 'Zone limite';
+        ? 'Longue jetée (estacade)'
+        : 'Quai incertain';
   const observedLabel = observedQuay === 'vieux-port' ? 'Vieux Port' : 'Estacade';
   const heightFr = crossing.waterHeightMeters.toFixed(2).replace('.', ',');
   const timingNote =

@@ -39,9 +39,7 @@ export interface ScheduleException {
   date: string;
   direction?: Direction;
   note: string;
-  /** Optional replacement departure times ("HH:mm") */
   overrideTimes?: string[];
-  /** Optional times to mark cancelled */
   cancelledTimes?: string[];
 }
 
@@ -53,6 +51,10 @@ export interface RouteConfig {
     officialScheduleUrl: string;
     bookingUrl: string;
     phone: string;
+  };
+  mapsUrl: {
+    vieuxPort: string;
+    estacade: string;
   };
   timezone: 'Europe/Paris';
   crossingMin: number;
@@ -95,7 +97,6 @@ export interface EvaluatedEvent {
   portName: string;
   ts: number;
   timeLabel: string;
-  /** Only Roscoff side switches quay in v1; Batz side is fixed. */
   isVariableQuay: boolean;
   quayStatus?: QuayStatus;
   extraWalkMin?: number;
@@ -107,30 +108,36 @@ export interface EvaluatedCrossing {
   direction: Direction;
   departure: EvaluatedEvent;
   arrival: EvaluatedEvent;
-  /** Which event drives the Roscoff quay decision */
   roscoffEvalTs: number;
   status: QuayStatus;
   confidence: ConfidenceLevel;
-  /** Signed minutes relative to nearest High Water (negative = before PM, positive = after PM) */
+  /** Signed whole minutes relative to the displayed nearest High Water minute (guaranteed consistent with nearestHwTimeLabel) */
   deltaFromHwMin: number;
   nearestHwTs: number;
   nearestHwTimeLabel: string;
   nearestHwHeight: number;
   nearestHwCoeff: number;
-  /** Predicted water height (m above ZH) at Roscoff evaluation time */
   waterHeightMeters: number;
-  /** Recommended time to leave the Vieux Port reference point (Roscoff -> Batz only) */
+  /** Recommended time to be at / leave the Vieux Port reference point (Roscoff -> Batz only) */
   leaveOldPortByTs: number | null;
   leaveOldPortByLabel: string | null;
+  /** Real walking-adjusted arrival time at Roscoff Vieux Port (Batz -> Roscoff only) */
+  vieuxPortArrivalMinLabel: string | null;
+  vieuxPortArrivalMaxLabel: string | null;
   extraWalkMin: number;
   cancelled: boolean;
   cancelReason: string | null;
 }
 
 export interface RibbonSegment {
-  /** Minute of day [0..1440] in Europe/Paris (or up to 1380/1500 on DST days) */
   startMin: number;
   endMin: number;
+  status: QuayStatus;
+}
+
+export interface QuayWindowSummary {
+  startLabel: string;
+  endLabel: string;
   status: QuayStatus;
 }
 
@@ -146,6 +153,12 @@ export interface DaySummary {
   maxCoeff: number | null;
   hasSpringTideWarning: boolean;
   ribbonSegments: RibbonSegment[];
+  vieuxPortWindows: QuayWindowSummary[];
   crossings: EvaluatedCrossing[];
   exceptionNote: string | null;
+}
+
+export interface NoEstacadeAdvice {
+  kind: 'already-vieux-port' | 'later-vieux-port' | 'only-uncertain' | 'none-today';
+  crossing: EvaluatedCrossing | null;
 }

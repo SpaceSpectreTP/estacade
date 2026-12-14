@@ -1,7 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ROSCOFF_BATZ_CONFIG } from '../config/roscoff-batz';
-import { evaluateDay, findNextCrossing } from '../engine/quay/evaluate';
-import { addCalendarDays, formatParisDateISO, isValidCalendarDate } from '../engine/time/paris';
+import {
+  evaluateDay,
+  findNextCrossing,
+  getNoEstacadeAdvice,
+  getTomorrowFirstCrossing,
+} from '../engine/quay/evaluate';
+import {
+  addCalendarDays,
+  formatParisDateISO,
+  formatParisFrenchShortDate,
+  isValidCalendarDate,
+} from '../engine/time/paris';
 import type { Direction, EvaluatedCrossing } from '../engine/types';
 import { DateBar } from './components/DateBar';
 import { DayRibbon } from './components/DayRibbon';
@@ -11,6 +21,8 @@ import { MethodDrawer } from './components/MethodDrawer';
 import { SailingList } from './components/SailingList';
 
 const STORAGE_DIR_KEY = 'estacade:direction';
+const PICKER_MIN_DATE = '2026-10-15';
+const PICKER_MAX_DATE = '2027-12-31';
 
 function readInitialParams(): {
   direction: Direction;
@@ -32,14 +44,13 @@ function readInitialParams(): {
         direction = saved;
       }
     } catch {
-      // ignore storage errors in private browsing
+      // ignore storage errors
     }
   }
 
   const dateParam = params.get('date');
   const date = dateParam && isValidCalendarDate(dateParam) ? dateParam : null;
 
-  // Require an explicit ISO timezone (Z or +/-HH:MM) and a sane year range to stay host-TZ independent
   const nowParam = params.get('now');
   let overrideNowSec: number | null = null;
   if (nowParam && /(?:Z|[+-]\d{2}:\d{2})$/.test(nowParam)) {
@@ -52,6 +63,17 @@ function readInitialParams(): {
   }
 
   return { direction, date, overrideNowSec };
+}
+
+function formatOfMonthYearFrench(dateStr: string): string {
+  const [y, m] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y ?? 2027, (m ?? 1) - 1, 15));
+  const label = new Intl.DateTimeFormat('fr-FR', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  }).format(dt);
+  return /^[aeiouyâàéèêëîïôùû]/i.test(label) ? `d’${label}` : `de ${label}`;
 }
 
 export function App() {
@@ -67,12 +89,12 @@ export function App() {
     initial.date && initial.date !== todayStr ? initial.date : null,
   );
   const dateStr = selectedDate ?? todayStr;
+
   const [manualSelectedId, setManualSelectedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [showMethod, setShowMethod] = useState<boolean>(false);
   const [shareCopied, setShareCopied] = useState<boolean>(false);
 
-  // Tick real clock every 30s unless pinned via ?now=...
   useEffect(() => {
     if (initial.overrideNowSec !== null) return;
     const timer = window.setInterval(() => {
@@ -81,7 +103,6 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [initial.overrideNowSec]);
 
-  // Persist direction & keep URL shareable cleanly
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_DIR_KEY, direction);
@@ -104,6 +125,7 @@ export function App() {
   );
 
   const isToday = dateStr === todayStr;
+  const isPastDate = dateStr < todayStr;
   const nextUpcoming = useMemo(
     () => (isToday ? findNextCrossing(day.crossings, nowTsSec) : null),
     [day.crossings, isToday, nowTsSec],
@@ -122,6 +144,35 @@ export function App() {
     if (isToday) return nextUpcoming;
     return firstActive;
   }, [day.crossings, firstActive, isToday, manualSelectedId, nextUpcoming]);
+
+  // Explain suppressed Sunday / holiday first boat right inside the hero card!
+  const cancelledMorningNotice = useMemo(() => {
+    const firstCancelled = day.crossings.find((c) => c.cancelled);
+    if (!firstCancelled || !firstActive) return null;
+    // Show whenever viewing the first active boat of the day (or before it departs on Today)
+    const relevantNow =
+      !isToday || nowTsSec < firstActive.departure.ts;
+    if (!relevantNow) return null;
+    const reasonWord = day.holidayName
+      ? day.isSunday
+        ? `dimanche · ${day.holidayName}`
+        : day.holidayName
+      : 'dimanche';
+    return `Pas de bateau à ${firstCancelled.departure.timeLabel} (${reasonWord}) · premier départ à ${firstActive.departure.timeLabel}`;
+  }, [day.crossings, day.holidayName, day.isSunday, firstActive, isToday, nowTsSec]);
+
+  // Comparative advice: can the user avoid the estacade by taking a later boat?
+  const advice = useMemo(() => {
+    if (!day.inVerifiedPeriod || !activeCrossing) return null;
+    const fromTs = isToday ? nowTsSec : activeCrossing.departure.ts;
+    return getNoEstacadeAdvice(day.crossings, activeCrossing, fromTs);
+  }, [activeCrossing, day.crossings, day.inVerifiedPeriod, isToday, nowTsSec]);
+
+  // Tomorrow preview when today's last boat has departed
+  const tomorrowPreview = useMemo(() => {
+    if (!isToday || !day.inVerifiedPeriod || nextUpcoming !== null) return null;
+    return getTomorrowFirstCrossing(dateStr, direction, ROSCOFF_BATZ_CONFIG);
+  }, [dateStr, day.inVerifiedPeriod, direction, isToday, nextUpcoming]);
 
   function handleChangeDirection(nextDir: Direction) {
     setDirection(nextDir);
@@ -142,15 +193,10 @@ export function App() {
     setExpandedId((prev) => (prev === c.id ? null : c.id));
   }
 
-  function handleOpenFeedback(crossingId: string) {
-    setManualSelectedId(crossingId);
-    setExpandedId(crossingId);
-    window.setTimeout(() => {
-      document.getElementById(`crossing-${crossingId}`)?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
-      });
-    }, 30);
+  function handleJumpToCrossing(c: EvaluatedCrossing) {
+    setManualSelectedId(c.id);
+    setExpandedId(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   async function handleShareLink() {
@@ -172,57 +218,58 @@ export function App() {
   }
 
   const tomorrowStr = addCalendarDays(todayStr, 1);
+  const isEveningFinished = isToday && day.inVerifiedPeriod && nextUpcoming === null && !manualSelectedId;
 
   return (
     <div className="app-shell" data-app-ready="true">
       <header className="masthead">
         <div className="brand-group">
           <h1 className="brand-title">Estacade</h1>
-          <span className="brand-meta">
-            Roscoff ↔ Île de Batz<span className="brand-coords"> · 48°43′N 3°58′W</span>
-          </span>
+          <span className="brand-meta">Roscoff ↔ Île de Batz</span>
         </div>
         <button
           type="button"
-          className="beta-pill"
+          className="season-pill"
           aria-expanded={showMethod}
           aria-controls="method-panel"
           onClick={() => setShowMethod((v) => !v)}
         >
-          Bêta · Hiver {showMethod ? '−' : '?'}
+          Horaires d’hiver
         </button>
       </header>
 
-      <div className="direction-toggle" role="group" aria-label="Sens de la traversée">
-        <button
-          type="button"
-          className="direction-btn"
-          aria-pressed={direction === 'roscoff-to-batz'}
-          onClick={() => handleChangeDirection('roscoff-to-batz')}
-        >
-          <span className="direction-main">Départ Roscoff</span>
-          <span className="direction-sub">→ Île de Batz</span>
-        </button>
-        <button
-          type="button"
-          className="direction-btn"
-          aria-pressed={direction === 'batz-to-roscoff'}
-          onClick={() => handleChangeDirection('batz-to-roscoff')}
-        >
-          <span className="direction-main">Départ Batz</span>
-          <span className="direction-sub">→ Roscoff (+15 min)</span>
-        </button>
-      </div>
+      <div className="controls-stack">
+        <div className="direction-toggle" role="group" aria-label="Sens de la traversée">
+          <button
+            type="button"
+            className="direction-btn"
+            aria-pressed={direction === 'roscoff-to-batz'}
+            onClick={() => handleChangeDirection('roscoff-to-batz')}
+          >
+            <span className="direction-main">Départ Roscoff</span>
+            <span className="direction-sub">→ Île de Batz</span>
+          </button>
+          <button
+            type="button"
+            className="direction-btn"
+            aria-pressed={direction === 'batz-to-roscoff'}
+            onClick={() => handleChangeDirection('batz-to-roscoff')}
+          >
+            <span className="direction-main">Départ Batz</span>
+            <span className="direction-sub">→ Roscoff</span>
+          </button>
+        </div>
 
-      <DateBar
-        dateStr={dateStr}
-        todayStr={todayStr}
-        minDate={day.verifiedRange.startDate}
-        maxDate={day.verifiedRange.endDate}
-        shareCopied={shareCopied}
-        onChangeDate={handleChangeDate}
-        onShareLink={() => void handleShareLink()}
-      />
+        <DateBar
+          dateStr={dateStr}
+          todayStr={todayStr}
+          minDate={PICKER_MIN_DATE}
+          maxDate={PICKER_MAX_DATE}
+          shareCopied={shareCopied}
+          onChangeDate={handleChangeDate}
+          onShareLink={() => void handleShareLink()}
+        />
+      </div>
 
       {day.hasSpringTideWarning && (
         <div className="alert-strip" role="alert">
@@ -241,7 +288,7 @@ export function App() {
             target="_blank"
             rel="noopener noreferrer"
           >
-            Site officiel
+            Compagnie
             <ExternalLinkIcon />
           </a>
         </div>
@@ -257,92 +304,140 @@ export function App() {
       )}
 
       {!day.inVerifiedPeriod ? (
-        <section className="hero-empty">
-          <h2 className="hero-empty-title">Hors période vérifiée</h2>
-          <p className="hero-empty-text">
-            Cette version bêta couvre uniquement la grille d’hiver vérifiée (du 15 octobre 2026 au
-            31 mars 2027). Les horaires de printemps/été seront ajoutés dès publication confirmée.
-          </p>
-          <a
-            className="primary-btn"
-            href={ROSCOFF_BATZ_CONFIG.operator.officialScheduleUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Consulter vedettes-ile-de-batz.com
-            <ExternalLinkIcon />
-          </a>
-        </section>
-      ) : (
-        <main>
-          {activeCrossing ? (
-            <HeroCrossing
-              crossing={activeCrossing}
-              isNextUpcoming={Boolean(nextUpcoming && activeCrossing.id === nextUpcoming.id)}
-              isToday={isToday}
-              nowTsSec={nowTsSec}
-              onOpenFeedback={handleOpenFeedback}
-            />
-          ) : (
+        <main className="workspace-grid" data-layout="out-of-period">
+          <div className="slot-hero">
             <section className="hero-empty">
-              <h2 className="hero-empty-title">Dernier bateau du jour parti</h2>
+              <h2 className="hero-empty-title">
+                Horaires {formatOfMonthYearFrench(dateStr)} non encore disponibles
+              </h2>
               <p className="hero-empty-text">
-                Aucune autre traversée prévue aujourd’hui dans ce sens. Touchez une traversée
-                ci-dessous ou consultez demain.
+                Estacade intègre actuellement les horaires d’hiver confirmés jusqu’au 31 mars 2027.
+                Les fenêtres Vieux Port / longue jetée restent néanmoins calculées pour cette date.
               </p>
-              {tomorrowStr <= day.verifiedRange.endDate && (
+              <a
+                className="primary-btn"
+                href={ROSCOFF_BATZ_CONFIG.operator.officialScheduleUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Consulter les horaires officiels
+                <ExternalLinkIcon />
+              </a>
+            </section>
+          </div>
+          <div className="slot-list">
+            <DayRibbon
+              day={day}
+              direction={direction}
+              selectedId={null}
+              nowTsSec={nowTsSec}
+              isToday={isToday}
+            />
+          </div>
+        </main>
+      ) : (
+        <main className="workspace-grid">
+          <div className="slot-hero">
+            {activeCrossing ? (
+              <HeroCrossing
+                crossing={activeCrossing}
+                isNextUpcoming={Boolean(nextUpcoming && activeCrossing.id === nextUpcoming.id)}
+                isToday={isToday}
+                nowTsSec={nowTsSec}
+                cancelledMorningNotice={cancelledMorningNotice}
+              />
+            ) : (
+              <section className="hero-empty">
+                <h2 className="hero-empty-title">Dernier bateau du jour parti</h2>
+                {tomorrowPreview ? (
+                  <div
+                    className="tomorrow-preview"
+                    data-status={tomorrowPreview.crossing.status}
+                  >
+                    <span className="tomorrow-preview-kicker">
+                      Demain ({formatParisFrenchShortDate(tomorrowPreview.date)}) · premier départ
+                    </span>
+                    <div className="tomorrow-preview-line">
+                      <span className="tomorrow-preview-time">
+                        {tomorrowPreview.crossing.departure.timeLabel}
+                      </span>
+                      <span>
+                        {tomorrowPreview.crossing.status === 'vieux-port'
+                          ? 'Vieux Port prévu · sans longue jetée'
+                          : tomorrowPreview.crossing.status === 'estacade'
+                            ? 'Longue jetée prévue (590 m · +10 min)'
+                            : 'Quai incertain'}
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="hero-empty-text">
+                    Aucune autre traversée prévue aujourd’hui dans ce sens.
+                  </p>
+                )}
                 <button
                   type="button"
                   className="primary-btn"
                   onClick={() => handleChangeDate(tomorrowStr)}
                 >
-                  Voir les départs de demain
+                  Voir toute la journée de demain
                 </button>
-              )}
-            </section>
+              </section>
+            )}
+          </div>
+
+          <div className="slot-list">
+            <SailingList
+              crossings={day.crossings}
+              selectedId={activeCrossing?.id ?? null}
+              expandedId={expandedId}
+              isToday={isToday}
+              isPastDate={isPastDate}
+              nowTsSec={nowTsSec}
+              advice={advice}
+              onSelectAndToggle={handleSelectAndToggleRow}
+              onJumpToCrossing={handleJumpToCrossing}
+            />
+          </div>
+
+          {!isEveningFinished && (
+            <div className="slot-ribbon">
+              <DayRibbon
+                day={day}
+                direction={direction}
+                selectedId={activeCrossing?.id ?? null}
+                nowTsSec={nowTsSec}
+                isToday={isToday}
+              />
+            </div>
           )}
-
-          <DayRibbon
-            day={day}
-            direction={direction}
-            selectedId={activeCrossing?.id ?? null}
-            nowTsSec={nowTsSec}
-            isToday={isToday}
-          />
-
-          <SailingList
-            crossings={day.crossings}
-            selectedId={activeCrossing?.id ?? null}
-            expandedId={expandedId}
-            isToday={isToday}
-            nowTsSec={nowTsSec}
-            onSelectAndToggle={handleSelectAndToggleRow}
-          />
         </main>
       )}
 
       <footer className="app-footer">
         <p className="footer-disclaimer">
-          Outil expérimental non officiel — les horaires et l’embarcadère réels restent décidés par
-          les {ROSCOFF_BATZ_CONFIG.operator.name} (météo, grandes marées, travaux).
+          Outil indépendant non officiel — les horaires et le quai réels restent décidés par les{' '}
+          {ROSCOFF_BATZ_CONFIG.operator.name} (météo, grandes marées, travaux).
         </p>
         <div className="footer-links">
-          <a
-            className="official-link"
-            href={ROSCOFF_BATZ_CONFIG.operator.officialScheduleUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Horaires &amp; alertes officiels
-            <ExternalLinkIcon />
-          </a>
+          {day.inVerifiedPeriod && (
+            <a
+              className="official-link"
+              href={ROSCOFF_BATZ_CONFIG.operator.officialScheduleUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Horaires &amp; alertes officiels
+              <ExternalLinkIcon />
+            </a>
+          )}
           <button
             type="button"
-            className="beta-pill"
+            className="season-pill"
             aria-expanded={showMethod}
             onClick={() => setShowMethod((v) => !v)}
           >
-            {showMethod ? 'Masquer la méthode' : 'Méthode & précision SHOM'}
+            {showMethod ? 'Masquer l’explication' : 'Comment est estimé le quai ?'}
           </button>
         </div>
 

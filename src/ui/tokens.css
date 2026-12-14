@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Estacade Design Tokens — Breton Nautical Chart / Daylight Harbor Board
+   Estacade Design Tokens — Breton Nautical Chart / Traveler-First Daylight
    Strict zero-slop token boundary: NO raw hex or rgba outside this file.
    ========================================================================== */
 
@@ -19,31 +19,37 @@
 
   /* Typography inks (WCAG AA/AAA verified on --surface-page & --surface-sheet) */
   --ink-primary: #0d1b2a;
-  --ink-secondary: #394857;
-  --ink-muted: #5b6773;
+  --ink-secondary: #334252;
+  --ink-muted: #525f6b;
   --ink-on-dark: #fcfbf8;
   --ink-on-dark-muted: #c2ccd6;
 
-  /* Semantic Signal 1 — Vieux Port (deep harbour teal-navy) */
+  /* Semantic 1 — Vieux Port (deep harbour teal-navy) */
   --vp-bar: #0c5872;
   --vp-fg: #084459;
   --vp-bg: #deeff4;
   --vp-border: #87bcd0;
   --vp-track: #156d8a;
 
-  /* Semantic Signal 2 — Estacade 590 m (Breton buoy vermilion-rust) */
-  --est-bar: #b6351a;
-  --est-fg: #942610;
-  --est-bg: #f9e6e1;
-  --est-border: #dfa091;
-  --est-track: #c43f23;
+  /* Semantic 2 — Longue jetée / Estacade (calm Breton terracotta, NOT error red) */
+  --est-bar: #b05022;
+  --est-fg: #873a14;
+  --est-bg: #f8eae2;
+  --est-border: #dba588;
+  --est-track: #bc5a2b;
 
-  /* Semantic Signal 3 — Zone limite (maritime signal ochre) */
+  /* Semantic 3 — Quai incertain (maritime signal ochre) */
   --lim-bar: #b26e09;
   --lim-fg: #754500;
   --lim-bg: #faf0d7;
   --lim-border: #d9b566;
   --lim-track: #cc8414;
+
+  /* Semantic 4 — True alert / cancellation (reserved ONLY for warnings & cancelled boats) */
+  --alert-bar: #a62626;
+  --alert-fg: #851b1b;
+  --alert-bg: #fbe9e9;
+  --alert-border: #df9e9e;
 
   /* Focus ring */
   --focus-ring: #0c5872;
@@ -52,13 +58,13 @@
   --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Controlled type ramp (6 stops) */
-  --text-xs: 0.75rem;    /* 12px */
-  --text-sm: 0.8125rem;  /* 13px */
+  /* Controlled type ramp (readable outdoors at 62+) */
+  --text-xs: 0.8125rem;  /* 13px */
+  --text-sm: 0.875rem;   /* 14px */
   --text-base: 0.9375rem;/* 15px */
   --text-md: 1.0625rem;  /* 17px */
   --text-lg: 1.375rem;   /* 22px */
-  --text-xl: 2.375rem;   /* 38px */
+  --text-xl: 2.25rem;    /* 36px */
 
   /* 4px spacing scale */
   --space-1: 4px;
@@ -74,9 +80,10 @@
   --radius-md: 6px;
 
   /* Layout */
-  --container-max: 600px;
+  --container-mobile: 600px;
+  --container-desktop: 980px;
   --touch-min: 48px;
 
-  /* Motion (reactive only, <= 150ms) */
+  /* Motion (reactive only, <= 120ms) */
   --transition-fast: 120ms ease;
 }
