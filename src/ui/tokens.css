@@ -1,0 +1,82 @@
+/* ==========================================================================
+   Estacade Design Tokens — Breton Nautical Chart / Daylight Harbor Board
+   Strict zero-slop token boundary: NO raw hex or rgba outside this file.
+   ========================================================================== */
+
+:root {
+  /* Surfaces (warm salt-paper chart, anti-glare daylight) */
+  --surface-page: #f5f2eb;
+  --surface-sheet: #fcfbf8;
+  --surface-inset: #ebe6dc;
+  --surface-inset-hover: #e2dcd0;
+  --surface-dark: #0d1b2a;
+  --surface-dark-hover: #172a3f;
+
+  /* Structural hairlines */
+  --border-hairline: #d4cdc0;
+  --border-subtle: #e3ddd1;
+  --border-strong: #8f8779;
+
+  /* Typography inks (WCAG AA/AAA verified on --surface-page & --surface-sheet) */
+  --ink-primary: #0d1b2a;
+  --ink-secondary: #394857;
+  --ink-muted: #5b6773;
+  --ink-on-dark: #fcfbf8;
+  --ink-on-dark-muted: #c2ccd6;
+
+  /* Semantic Signal 1 — Vieux Port (deep harbour teal-navy) */
+  --vp-bar: #0c5872;
+  --vp-fg: #084459;
+  --vp-bg: #deeff4;
+  --vp-border: #87bcd0;
+  --vp-track: #156d8a;
+
+  /* Semantic Signal 2 — Estacade 590 m (Breton buoy vermilion-rust) */
+  --est-bar: #b6351a;
+  --est-fg: #942610;
+  --est-bg: #f9e6e1;
+  --est-border: #dfa091;
+  --est-track: #c43f23;
+
+  /* Semantic Signal 3 — Zone limite (maritime signal ochre) */
+  --lim-bar: #b26e09;
+  --lim-fg: #754500;
+  --lim-bg: #faf0d7;
+  --lim-border: #d9b566;
+  --lim-track: #cc8414;
+
+  /* Focus ring */
+  --focus-ring: #0c5872;
+
+  /* Typography */
+  --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Controlled type ramp (6 stops) */
+  --text-xs: 0.75rem;    /* 12px */
+  --text-sm: 0.8125rem;  /* 13px */
+  --text-base: 0.9375rem;/* 15px */
+  --text-md: 1.0625rem;  /* 17px */
+  --text-lg: 1.375rem;   /* 22px */
+  --text-xl: 2.375rem;   /* 38px */
+
+  /* 4px spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Max 2 border-radii */
+  --radius-sm: 2px;
+  --radius-md: 6px;
+
+  /* Layout */
+  --container-max: 600px;
+  --touch-min: 48px;
+
+  /* Motion (reactive only, <= 150ms) */
+  --transition-fast: 120ms ease;
+}

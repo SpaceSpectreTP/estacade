@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+echo "▶ 1/4 TypeScript strict check"
+npx tsc --noEmit
+
+echo "▶ 2/4 Vitest (default TZ)"
+npx vitest run
+
+echo "▶ 3/4 Vitest cross-timezone replay (America/New_York & Pacific/Auckland)"
+TZ=America/New_York npx vitest run --silent
+TZ=Pacific/Auckland npx vitest run --silent
+
+echo "▶ 4/4 Production Vite build"
+npx vite build
+
+echo "✓ All deterministic checks passed."

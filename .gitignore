@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+research/
+RECHERCHE.md
+.DS_Store
+*.log
+scratch/
