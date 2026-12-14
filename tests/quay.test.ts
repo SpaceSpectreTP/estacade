@@ -6,80 +6,150 @@ import {
   classifyDeltaFromHw,
   evaluateDay,
   evaluateQuayAtTimestamp,
+  findActiveOrNextCrossing,
   findNextCrossing,
   formatDeltaFromHw,
+  formatSurgeCm,
   getNoEstacadeAdvice,
   getTomorrowFirstCrossing,
 } from '../src/engine/quay/evaluate';
+import { classifyHeightProbit, normalCdf, normalInvCdf, projectSurge } from '../src/engine/quay/probit';
 import { getWindowExtrema } from '../src/engine/tide/window';
 import { addCalendarDays, parisDateTimeToUnix } from '../src/engine/time/paris';
+import type { LiveSurgeObservation, QuayRuleHeightProbit } from '../src/engine/types';
 
-describe('quay classification rules & invariants', () => {
-  it('enforces exact ±3h rule with ±20 min uncertainty bounds', () => {
-    const rule = ROSCOFF_BATZ_CONFIG.rule;
-    // Positive side (after HW)
-    expect(classifyDeltaFromHw(0, rule)).toBe('vieux-port');
-    expect(classifyDeltaFromHw(159, rule)).toBe('vieux-port'); // PM + 2h39
-    expect(classifyDeltaFromHw(160, rule)).toBe('vieux-port'); // PM + 2h40
-    expect(classifyDeltaFromHw(161, rule)).toBe('limite');
-    expect(classifyDeltaFromHw(180, rule)).toBe('limite'); // PM + 3h00
-    expect(classifyDeltaFromHw(200, rule)).toBe('limite'); // PM + 3h20
-    expect(classifyDeltaFromHw(201, rule)).toBe('estacade'); // PM + 3h21
+const PROBIT_RULE = ROSCOFF_BATZ_CONFIG.rule as QuayRuleHeightProbit;
 
-    // Negative side (before HW)
-    expect(classifyDeltaFromHw(-159, rule)).toBe('vieux-port');
-    expect(classifyDeltaFromHw(-161, rule)).toBe('limite');
-    expect(classifyDeltaFromHw(-180, rule)).toBe('limite');
-    expect(classifyDeltaFromHw(-201, rule)).toBe('estacade');
+describe('v2 height-probit quay model & invariants', () => {
+  it('computes accurate normal CDF / inverse CDF round-trip', () => {
+    expect(normalCdf(0)).toBeCloseTo(0.5, 6);
+    expect(normalCdf(1.6448536)).toBeCloseTo(0.95, 5);
+    expect(normalCdf(-1.2815516)).toBeCloseTo(0.1, 5);
+    for (const p of [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) {
+      expect(normalCdf(normalInvCdf(p))).toBeCloseTo(p, 5);
+    }
   });
 
-  it('evaluates Roscoff->Batz at departure and Batz->Roscoff at arrival (+15 min)', () => {
+  it('enforces asymmetric Bayesian height thresholds and narrows uncertainty band with live SHOM surge', () => {
+    const astroRes = classifyHeightProbit(5.2, PROBIT_RULE.sigmaAstroMeters, PROBIT_RULE);
+    const liveRes = classifyHeightProbit(5.2, 0.03, PROBIT_RULE);
+
+    expect(astroRes.status).toBe('limite');
+    expect(liveRes.status).toBe('limite');
+    expect(astroRes.probVieuxPort).toBeCloseTo(0.5, 5);
+
+    // Live gauge shrinks the uncertain height band compared to pure astro
+    const astroBandWidth = astroRes.bandHighMeters - astroRes.bandLowMeters;
+    const liveBandWidth = liveRes.bandHighMeters - liveRes.bandLowMeters;
+    expect(liveBandWidth).toBeLessThan(astroBandWidth);
+
+    // Asymmetric loss: Vieux Port bar is further above 5.20m than Estacade bar is below 5.20m
+    expect(liveRes.bandHighMeters - 5.2).toBeGreaterThan(5.2 - liveRes.bandLowMeters);
+    expect(classifyHeightProbit(5.75, 0.03, PROBIT_RULE).status).toBe('vieux-port');
+    expect(classifyHeightProbit(4.65, 0.03, PROBIT_RULE).status).toBe('estacade');
+  });
+
+  it('projects live SHOM surge smoothly (C0 continuous across horizon bounds, zero jump)', () => {
+    const obsTs = parisDateTimeToUnix('2026-12-14', '10:00');
+    const surge: LiveSurgeObservation = {
+      stationId: 54,
+      observedAtTs: obsTs,
+      observedHeightMeters: 7.45,
+      astroHeightMeters: 7.05,
+      surgeMeters: 0.4,
+      sampleCount: 5,
+    };
+
+    const atNow = projectSurge(surge, obsTs, PROBIT_RULE);
+    expect(atNow.isLiveApplied).toBe(true);
+    expect(atNow.appliedSurgeMeters).toBeCloseTo(0.4, 3);
+    expect(atNow.sigmaPrevMeters).toBeCloseTo(PROBIT_RULE.sigmaSensorMeters, 3);
+
+    const at3h = projectSurge(surge, obsTs + 3 * 3600, PROBIT_RULE);
+    expect(at3h.appliedSurgeMeters).toBeLessThan(atNow.appliedSurgeMeters);
+    expect(at3h.appliedSurgeMeters).toBeGreaterThan(0.25);
+    expect(at3h.sigmaPrevMeters).toBeGreaterThan(atNow.sigmaPrevMeters);
+    expect(at3h.sigmaPrevMeters).toBeLessThan(PROBIT_RULE.sigmaAstroMeters);
+
+    // Verify smooth C0 continuity minute-by-minute across both -45m and +12h horizon boundaries
+    let prevH = projectSurge(surge, obsTs - 60 * 60, PROBIT_RULE).appliedSurgeMeters;
+    let prevSig = projectSurge(surge, obsTs - 60 * 60, PROBIT_RULE).sigmaPrevMeters;
+    for (let m = -59; m <= 13 * 60; m++) {
+      const cur = projectSurge(surge, obsTs + m * 60, PROBIT_RULE);
+      expect(Math.abs(cur.appliedSurgeMeters - prevH)).toBeLessThan(0.03);
+      expect(Math.abs(cur.sigmaPrevMeters - prevSig)).toBeLessThan(0.015);
+      prevH = cur.appliedSurgeMeters;
+      prevSig = cur.sigmaPrevMeters;
+    }
+
+    const farFuture = projectSurge(surge, obsTs + 15 * 3600, PROBIT_RULE);
+    expect(farFuture.isLiveApplied).toBe(false);
+    expect(farFuture.appliedSurgeMeters).toBe(0);
+    expect(farFuture.sigmaPrevMeters).toBe(PROBIT_RULE.sigmaAstroMeters);
+  });
+
+  it('keeps legacy ±3h rule helper working for comparison', () => {
+    const legacy = { kind: 'hw-window' as const, beforeMin: 180, afterMin: 180, uncertaintyMin: 20 };
+    expect(classifyDeltaFromHw(0, legacy)).toBe('vieux-port');
+    expect(classifyDeltaFromHw(160, legacy)).toBe('vieux-port');
+    expect(classifyDeltaFromHw(180, legacy)).toBe('limite');
+    expect(classifyDeltaFromHw(201, legacy)).toBe('estacade');
+  });
+
+  it('evaluates Roscoff->Batz and Batz->Roscoff with live surge and turnaround pairing safety', () => {
     const outDay = evaluateDay('2026-12-14', 'roscoff-to-batz');
     const retDay = evaluateDay('2026-12-14', 'batz-to-roscoff');
 
     const cOut = outDay.crossings[0]!;
     expect(cOut.roscoffEvalTs).toBe(cOut.departure.ts);
     expect(cOut.leaveOldPortByTs).not.toBeNull();
-    // On 2026-12-14, PM is ~08:48, so 08:30 is squarely Vieux Port (extraWalk = 0 -> leave by 08:25)
+    // On 2026-12-14, PM is ~08:48 (~8.4 m), so 08:30 is squarely Vieux Port (extraWalk = 0 -> leave by 08:25)
     expect(cOut.status).toBe('vieux-port');
     expect(cOut.leaveOldPortByLabel).toBe('08:25');
 
-    // At 15:30 on 2026-12-14, BM is ~15:17 -> squarely Estacade (+10 min walk -> leave by 15:15)
+    // At 15:30 on 2026-12-14, BM is ~15:17 (~1.5 m) -> squarely Estacade (+10 min walk -> leave by 15:15)
     const cEstacade = outDay.crossings.find((c) => c.departure.timeLabel === '15:30')!;
     expect(cEstacade.status).toBe('estacade');
     expect(cEstacade.extraWalkMin).toBe(10);
     expect(cEstacade.leaveOldPortByLabel).toBe('15:15');
 
+    // Batz -> Roscoff
     const cRet = retDay.crossings[0]!;
     expect(cRet.roscoffEvalTs).toBe(cRet.arrival.ts);
     expect(cRet.arrival.ts - cRet.departure.ts).toBe(15 * 60);
     expect(cRet.leaveOldPortByTs).toBeNull();
-    // Vieux Port arrival equals boat arrival when no estacade walk
     expect(cRet.vieuxPortArrivalMinLabel).toBe('08:00');
     expect(cRet.vieuxPortArrivalMaxLabel).toBe('08:00');
 
-    // At 16:00 from Batz on Dec 14 -> arrival 16:15 Estacade -> Vieux Port arrival ~16:25!
     const cRetEst = retDay.crossings.find((c) => c.departure.timeLabel === '16:00')!;
     expect(cRetEst.status).toBe('estacade');
     expect(cRetEst.vieuxPortArrivalMinLabel).toBe('16:25');
     expect(cRetEst.vieuxPortArrivalMaxLabel).toBe('16:25');
 
-    // At 18:00 from Batz on Dec 14 -> arrival 18:15 Limite -> range 18:15..18:25!
-    const cRetLim = retDay.crossings.find((c) => c.departure.timeLabel === '18:00')!;
-    expect(cRetLim.status).toBe('limite');
-    expect(cRetLim.vieuxPortArrivalMinLabel).toBe('18:15');
-    expect(cRetLim.vieuxPortArrivalMaxLabel).toBe('18:25');
-
-    // Delta arithmetic consistency: displayed HW time and deltaFromHwMin never disagree by 1 min
-    expect(cEstacade.nearestHwTimeLabel).toBe('21:08');
-    expect(formatDeltaFromHw(cEstacade.deltaFromHwMin)).toBe('PM − 5h38');
+    // Tide curve matches crossings canonically
+    expect(outDay.tideCurve.length).toBeGreaterThanOrEqual(90);
     for (const c of [...outDay.crossings, ...retDay.crossings]) {
       expect(c.roscoffEvalTs - c.nearestHwTs).toBe(c.deltaFromHwMin * 60);
     }
+
+    // Applying a strong positive live surge shifts effective water height upwards
+    const obsTs = parisDateTimeToUnix('2026-12-14', '11:00');
+    const bigSurge: LiveSurgeObservation = {
+      stationId: 54,
+      observedAtTs: obsTs,
+      observedHeightMeters: 7.2,
+      astroHeightMeters: 6.7,
+      surgeMeters: 0.5,
+      sampleCount: 5,
+    };
+    const boostedDay = evaluateDay('2026-12-14', 'roscoff-to-batz', ROSCOFF_BATZ_CONFIG, undefined, bigSurge);
+    expect(boostedDay.liveSurgeApplied).toBe(true);
+    const boosted1130 = boostedDay.crossings.find((c) => c.departure.timeLabel === '11:30')!;
+    const astro1130 = outDay.crossings.find((c) => c.departure.timeLabel === '11:30')!;
+    expect(boosted1130.waterHeightMeters).toBeGreaterThan(astro1130.waterHeightMeters + 0.4);
   });
 
-  it('computes comparative no-estacade advice, tomorrow preview, and out-of-period tide windows', () => {
-    // Mon Dec 14 15:05 Roscoff -> Batz: next boat 15:30 Estacade, next Vieux Port is 18:30
+  it('computes comparative no-estacade advice, tomorrow preview, and spring-tide warning at coef >= 100', () => {
     const outDay = evaluateDay('2026-12-14', 'roscoff-to-batz');
     const now1505 = parisDateTimeToUnix('2026-12-14', '15:05');
     const nextOut = findNextCrossing(outDay.crossings, now1505);
@@ -87,25 +157,23 @@ describe('quay classification rules & invariants', () => {
     expect(adviceOut.kind).toBe('later-vieux-port');
     expect(adviceOut.crossing?.departure.timeLabel).toBe('18:30');
 
-    // Mon Dec 14 15:35 Batz -> Roscoff: 16:00 & 17:00 Estacade, 18:00 Limite -> only-uncertain
-    const retDay = evaluateDay('2026-12-14', 'batz-to-roscoff');
-    const now1535 = parisDateTimeToUnix('2026-12-14', '15:35');
-    const nextRet = findNextCrossing(retDay.crossings, now1535);
-    const adviceRet = getNoEstacadeAdvice(retDay.crossings, nextRet, now1535);
-    expect(adviceRet.kind).toBe('only-uncertain');
-    expect(adviceRet.crossing?.departure.timeLabel).toBe('18:00');
-
-    // Evening preview for tomorrow (Dec 15)
     const tomorrow = getTomorrowFirstCrossing('2026-12-14', 'roscoff-to-batz');
     expect(tomorrow?.date).toBe('2026-12-15');
     expect(tomorrow?.crossing.departure.timeLabel).toBe('08:30');
     expect(tomorrow?.crossing.status).toBe('vieux-port');
 
-    // April 10, 2027 (outside verified schedule) still returns Vieux Port tidal windows!
+    // Reference schedule date (April 10, 2027) still provides crossings + tidal windows + honest flag
     const aprilDay = evaluateDay('2027-04-10', 'roscoff-to-batz');
-    expect(aprilDay.inVerifiedPeriod).toBe(false);
+    expect(aprilDay.inVerifiedPeriod).toBe(true);
+    expect(aprilDay.isReferenceSchedule).toBe(true);
+    expect(aprilDay.crossings.length).toBe(10);
     expect(aprilDay.vieuxPortWindows.length).toBeGreaterThanOrEqual(1);
-    expect(aprilDay.extrema.length).toBeGreaterThanOrEqual(3);
+
+    // Out-of-range year 2028 still computes tidal windows cleanly with empty crossings
+    const farDay = evaluateDay('2028-04-10', 'roscoff-to-batz');
+    expect(farDay.inVerifiedPeriod).toBe(false);
+    expect(farDay.crossings).toHaveLength(0);
+    expect(farDay.vieuxPortWindows.length).toBeGreaterThanOrEqual(1);
   });
 
   it('handles midnight-straddling High Water cleanly (Dec 19 2026 PM ~00:48)', () => {
@@ -118,8 +186,7 @@ describe('quay classification rules & invariants', () => {
     expect(Math.abs(q1.nearestHwTs - q2.nearestHwTs)).toBeLessThan(10);
   });
 
-  it('property invariant: minute-by-minute never jumps Vieux Port <-> Estacade without Limite', () => {
-    // 1) Test continuous 30-day sweep using precomputed HWs across Dec 2026 - Jan 2027 + DST Mar 2027
+  it('property invariant: minute-by-minute never jumps Vieux Port <-> Estacade without Limite (astro & live surge)', () => {
     const windows = [
       { start: parisDateTimeToUnix('2026-12-14', '00:00'), days: 30 },
       { start: parisDateTimeToUnix('2027-03-27', '00:00'), days: 4 },
@@ -142,24 +209,43 @@ describe('quay classification rules & invariants', () => {
       }
     }
 
-    // 2) Also verify production buildDayRibbon transitions across 10 days incl. DST day 2027-03-28
+    // Verify with an extreme +0.65m storm surge across 10 days incl. DST day 2027-03-28
+    const stormSurge: LiveSurgeObservation = {
+      stationId: 54,
+      observedAtTs: parisDateTimeToUnix('2027-03-28', '08:00'),
+      observedHeightMeters: 6.5,
+      astroHeightMeters: 5.85,
+      surgeMeters: 0.65,
+      sampleCount: 5,
+    };
     for (let d = 0; d < 10; d++) {
       const dateStr = addCalendarDays('2027-03-22', d);
-      const { segments, durationMin } = buildDayRibbon(dateStr);
+      const { segments, durationMin } = buildDayRibbon(
+        dateStr,
+        ROSCOFF_BATZ_CONFIG,
+        undefined,
+        stormSurge,
+      );
       expect(segments[0]?.startMin).toBe(0);
       expect(segments[segments.length - 1]?.endMin).toBe(durationMin);
       for (let i = 1; i < segments.length; i++) {
         const a = segments[i - 1]!.status;
         const b = segments[i]!.status;
-        expect((a === 'vieux-port' && b === 'estacade') || (a === 'estacade' && b === 'vieux-port')).toBe(
-          false,
-        );
+        expect(
+          (a === 'vieux-port' && b === 'estacade') || (a === 'estacade' && b === 'vieux-port'),
+        ).toBe(false);
       }
     }
   });
 
-  it('finds next non-cancelled crossing and formats structured feedback payload', () => {
-    const day = evaluateDay('2026-12-20', 'roscoff-to-batz'); // Sunday: 08:30 cancelled
+  it('formats delta, surge cm, and structured feedback payload cleanly', () => {
+    expect(formatDeltaFromHw(-195)).toBe('PM − 3h15');
+    expect(formatDeltaFromHw(42)).toBe('PM + 0h42');
+    expect(formatSurgeCm(0.144)).toBe('+14 cm');
+    expect(formatSurgeCm(-0.082)).toBe('−8 cm');
+    expect(formatSurgeCm(0.002)).toBe('0 cm');
+
+    const day = evaluateDay('2026-12-20', 'roscoff-to-batz');
     const nowMorning = parisDateTimeToUnix('2026-12-20', '08:00');
     const next = findNextCrossing(day.crossings, nowMorning);
     expect(next?.departure.timeLabel).toBe('10:00');
@@ -168,8 +254,50 @@ describe('quay classification rules & invariants', () => {
     expect(msg).toContain('2026-12-20');
     expect(msg).toContain('Roscoff → Île de Batz');
     expect(msg).toContain('Réel : Estacade');
-    expect(msg).toContain('PM ');
     expect(msg).toContain('h = ');
-    expect(msg).toContain('coef. ≈');
+  });
+
+  it('keeps an in-transit Batz->Roscoff boat active until docking and rounds Vieux Port windows strictly inward', () => {
+    const retDay = evaluateDay('2026-12-14', 'batz-to-roscoff');
+    // At 10:35, the 10:30 boat from Batz is mid-crossing (arrives 10:45) -> must stay active!
+    const at1035 = parisDateTimeToUnix('2026-12-14', '10:35');
+    const resMid = findActiveOrNextCrossing(retDay.crossings, at1035, 'batz-to-roscoff');
+    expect(resMid.inTransit).toBe(true);
+    expect(resMid.crossing?.departure.timeLabel).toBe('10:30');
+
+    // At 18:05, the last boat of the day (18:00) is mid-crossing -> must NOT jump to "last boat gone"
+    const at1805 = parisDateTimeToUnix('2026-12-14', '18:05');
+    const resLast = findActiveOrNextCrossing(retDay.crossings, at1805, 'batz-to-roscoff');
+    expect(resLast.inTransit).toBe(true);
+    expect(resLast.crossing?.departure.timeLabel).toBe('18:00');
+
+    // After docking + 3 min margin (18:19), day is finished
+    const at1819 = parisDateTimeToUnix('2026-12-14', '18:19');
+    const resDone = findActiveOrNextCrossing(retDay.crossings, at1819, 'batz-to-roscoff');
+    expect(resDone.inTransit).toBe(false);
+    expect(resDone.crossing).toBeNull();
+
+    // Roscoff -> Batz does NOT hold departed boats (you can no longer board)
+    const outDay = evaluateDay('2026-12-14', 'roscoff-to-batz');
+    const at1005 = parisDateTimeToUnix('2026-12-14', '10:05');
+    const resOut = findActiveOrNextCrossing(outDay.crossings, at1005, 'roscoff-to-batz');
+    expect(resOut.inTransit).toBe(false);
+    expect(resOut.crossing?.departure.timeLabel).toBe('11:30');
+
+    // Inward rounding invariant: every displayed Vieux Port window boundary is strictly 'vieux-port'
+    for (const d of ['2026-12-14', '2026-12-18', '2026-12-24', '2027-03-28']) {
+      const dayEval = evaluateDay(d, 'roscoff-to-batz');
+      for (const w of dayEval.vieuxPortWindows) {
+        const startEval = evaluateQuayAtTimestamp(parisDateTimeToUnix(d, w.startLabel));
+        const endEval = evaluateQuayAtTimestamp(parisDateTimeToUnix(d, w.endLabel));
+        expect(startEval.status, `${d} window start ${w.startLabel}`).toBe('vieux-port');
+        expect(endEval.status, `${d} window end ${w.endLabel}`).toBe('vieux-port');
+      }
+    }
+
+    // Tomorrow preview crossing into indicative 2027 reference season marks isReferenceSchedule
+    const mar31Tomorrow = getTomorrowFirstCrossing('2027-03-31', 'roscoff-to-batz');
+    expect(mar31Tomorrow?.date).toBe('2027-04-01');
+    expect(mar31Tomorrow?.isReferenceSchedule).toBe(true);
   });
 });

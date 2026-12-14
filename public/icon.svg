@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0D1B2A"/>
+  <!-- Horizon / water baseline -->
+  <path d="M64 344 C132 320, 200 320, 256 344 C312 368, 380 368, 448 344" stroke="#5FA8C2" stroke-width="20" stroke-linecap="round" fill="none"/>
+  <!-- Estacade pier deck & pilings -->
+  <path d="M80 264 H416" stroke="#F5F2EB" stroke-width="28" stroke-linecap="square"/>
+  <path d="M112 264 V352 M192 264 V338 M272 264 V348 M352 264 V358 M416 264 V348" stroke="#F5F2EB" stroke-width="22" stroke-linecap="square"/>
+  <!-- Beacon at pier head -->
+  <circle cx="404" cy="172" r="44" fill="#B05022"/>
+  <circle cx="404" cy="172" r="18" fill="#F5F2EB"/>
+</svg>

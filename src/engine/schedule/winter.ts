@@ -9,8 +9,15 @@ export interface ResolvedDeparture {
 }
 
 export interface DayScheduleResolution {
+  /** True when any period (verified or reference) supplies scheduled departures for dateStr. */
+  hasSchedule: boolean;
+  /** True only when dateStr falls inside an officially verified period (not a carried-over reference). */
   inVerifiedPeriod: boolean;
+  /** True when dateStr uses a seasonal timetable carried over from the 2026 reference brochure. */
+  isReferenceSchedule: boolean;
+  referenceScheduleNote: string | null;
   periodLabel: string | null;
+  periodShortLabel: string | null;
   verifiedRange: { startDate: string; endDate: string };
   isSunday: boolean;
   holidayName: string | null;
@@ -23,17 +30,21 @@ export function resolveDaySchedule(
   direction: Direction,
   config: RouteConfig,
 ): DayScheduleResolution {
-  const firstPeriod = config.periods[0]!;
-  const lastPeriod = config.periods[config.periods.length - 1]!;
+  const verifiedPeriods = config.periods.filter((p) => !p.isReferenceSchedule);
+  const rangeSource = verifiedPeriods.length > 0 ? verifiedPeriods : config.periods;
   const verifiedRange = {
-    startDate: firstPeriod.startDate,
-    endDate: lastPeriod.endDate,
+    startDate: rangeSource[0]!.startDate,
+    endDate: rangeSource[rangeSource.length - 1]!.endDate,
   };
 
   if (!isValidCalendarDate(dateStr)) {
     return {
+      hasSchedule: false,
       inVerifiedPeriod: false,
+      isReferenceSchedule: false,
+      referenceScheduleNote: null,
       periodLabel: null,
+      periodShortLabel: null,
       verifiedRange,
       isSunday: false,
       holidayName: null,
@@ -48,8 +59,12 @@ export function resolveDaySchedule(
   const period = config.periods.find((p) => dateStr >= p.startDate && dateStr <= p.endDate);
   if (!period) {
     return {
+      hasSchedule: false,
       inVerifiedPeriod: false,
+      isReferenceSchedule: false,
+      referenceScheduleNote: null,
       periodLabel: null,
+      periodShortLabel: null,
       verifiedRange,
       isSunday,
       holidayName,
@@ -58,14 +73,22 @@ export function resolveDaySchedule(
     };
   }
 
+  const isReferenceSchedule = Boolean(period.isReferenceSchedule);
+  const inVerifiedPeriod = !isReferenceSchedule;
+  const referenceScheduleNote = period.referenceNote ?? null;
+
   const exception = config.exceptions.find(
     (ex) => ex.date === dateStr && (!ex.direction || ex.direction === direction),
   );
 
   if (exception?.overrideTimes) {
     return {
-      inVerifiedPeriod: true,
+      hasSchedule: true,
+      inVerifiedPeriod,
+      isReferenceSchedule,
+      referenceScheduleNote,
       periodLabel: period.label,
+      periodShortLabel: period.shortLabel,
       verifiedRange,
       isSunday,
       holidayName,
@@ -107,8 +130,12 @@ export function resolveDaySchedule(
   });
 
   return {
-    inVerifiedPeriod: true,
+    hasSchedule: true,
+    inVerifiedPeriod,
+    isReferenceSchedule,
+    referenceScheduleNote,
     periodLabel: period.label,
+    periodShortLabel: period.shortLabel,
     verifiedRange,
     isSunday,
     holidayName,

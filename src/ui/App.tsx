@@ -1,8 +1,19 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ROSCOFF_BATZ_CONFIG } from '../config/roscoff-batz';
 import {
+  fetchLiveShomSurge,
+  MAX_SHOM_OBS_AGE_SEC,
+  readCachedShomSurge,
+} from '../engine/live/shom';
+import {
+  fetchLiveWeather,
+  readCachedWeather,
+  WEATHER_CACHE_TTL_SEC,
+} from '../engine/live/weather';
+import {
   evaluateDay,
-  findNextCrossing,
+  findActiveOrNextCrossing,
+  formatSurgeCm,
   getNoEstacadeAdvice,
   getTomorrowFirstCrossing,
 } from '../engine/quay/evaluate';
@@ -10,9 +21,16 @@ import {
   addCalendarDays,
   formatParisDateISO,
   formatParisFrenchShortDate,
+  formatParisTime,
   isValidCalendarDate,
 } from '../engine/time/paris';
-import type { Direction, EvaluatedCrossing } from '../engine/types';
+import type {
+  Direction,
+  EvaluatedCrossing,
+  LiveFeedStatus,
+  LiveSurgeObservation,
+  LiveWeatherSnapshot,
+} from '../engine/types';
 import { DateBar } from './components/DateBar';
 import { DayRibbon } from './components/DayRibbon';
 import { HeroCrossing } from './components/HeroCrossing';
@@ -23,6 +41,7 @@ import { SailingList } from './components/SailingList';
 const STORAGE_DIR_KEY = 'estacade:direction';
 const PICKER_MIN_DATE = '2026-10-15';
 const PICKER_MAX_DATE = '2027-12-31';
+const LIVE_POLL_INTERVAL_MS = 5 * 60 * 1000;
 
 function readInitialParams(): {
   direction: Direction;
@@ -95,12 +114,85 @@ export function App() {
   const [showMethod, setShowMethod] = useState<boolean>(false);
   const [shareCopied, setShareCopied] = useState<boolean>(false);
 
+  // Live SHOM REFMAR 54 surge + Open-Meteo AROME HD wind (progressive enhancement; 100% offline-capable)
+  const [liveSurge, setLiveSurge] = useState<LiveSurgeObservation | null>(() =>
+    initial.overrideNowSec === null ? readCachedShomSurge(Math.floor(Date.now() / 1000)) : null,
+  );
+  const [liveStatus, setLiveStatus] = useState<LiveFeedStatus>(() => {
+    if (initial.overrideNowSec !== null) return 'offline';
+    const cached = readCachedShomSurge(Math.floor(Date.now() / 1000));
+    return cached ? 'stale' : 'loading';
+  });
+  const [weather, setWeather] = useState<LiveWeatherSnapshot | null>(() =>
+    initial.overrideNowSec === null ? readCachedWeather(Math.floor(Date.now() / 1000)) : null,
+  );
+
   useEffect(() => {
     if (initial.overrideNowSec !== null) return;
     const timer = window.setInterval(() => {
       setNowTsSec(Math.floor(Date.now() / 1000));
     }, 30_000);
     return () => window.clearInterval(timer);
+  }, [initial.overrideNowSec]);
+
+  useEffect(() => {
+    // Deterministic replay mode (?now=...) stays strictly astronomical without hitting live feeds
+    if (initial.overrideNowSec !== null) return;
+
+    let cancelled = false;
+
+    async function refreshLive() {
+      const ts = Math.floor(Date.now() / 1000);
+      const [shomObs, weatherSnap] = await Promise.all([
+        fetchLiveShomSurge(ts),
+        fetchLiveWeather(
+          ROSCOFF_BATZ_CONFIG.liveSources.latitude,
+          ROSCOFF_BATZ_CONFIG.liveSources.longitude,
+          ts,
+        ),
+      ]);
+      if (cancelled) return;
+
+      if (shomObs) {
+        setLiveSurge(shomObs);
+        const ageSec = ts - shomObs.observedAtTs;
+        setLiveStatus(ageSec <= 20 * 60 ? 'live' : 'stale');
+      } else {
+        const cached = readCachedShomSurge(ts);
+        if (cached && ts - cached.observedAtTs <= MAX_SHOM_OBS_AGE_SEC) {
+          setLiveSurge(cached);
+          setLiveStatus('stale');
+        } else {
+          setLiveSurge(null);
+          setLiveStatus('offline');
+        }
+      }
+
+      if (weatherSnap) {
+        setWeather(weatherSnap);
+      }
+    }
+
+    void refreshLive();
+
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshLive();
+      }
+    }, LIVE_POLL_INTERVAL_MS);
+
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshLive();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [initial.overrideNowSec]);
 
   useEffect(() => {
@@ -119,17 +211,44 @@ export function App() {
     window.history.replaceState({}, '', url.toString());
   }, [direction, selectedDate, todayStr]);
 
+  const activeLiveSurge = useMemo(() => {
+    if (!liveSurge) return null;
+    if (nowTsSec - liveSurge.observedAtTs > MAX_SHOM_OBS_AGE_SEC) return null;
+    return liveSurge;
+  }, [liveSurge, nowTsSec]);
+
+  // Also expire in-memory weather snapshot after TTL so an open tab never shows stale wind
+  const activeWeather = useMemo(() => {
+    if (!weather) return null;
+    if (nowTsSec - weather.fetchedAtTs > WEATHER_CACHE_TTL_SEC) return null;
+    return weather;
+  }, [nowTsSec, weather]);
+
+  const effectiveLiveStatus: LiveFeedStatus = useMemo(() => {
+    if (liveStatus === 'loading') return 'loading';
+    if (!activeLiveSurge) return 'offline';
+    if (activeLiveSurge.fromCache || nowTsSec - activeLiveSurge.observedAtTs > 20 * 60) {
+      return 'stale';
+    }
+    return 'live';
+  }, [activeLiveSurge, liveStatus, nowTsSec]);
+
   const day = useMemo(
-    () => evaluateDay(dateStr, direction, ROSCOFF_BATZ_CONFIG),
-    [dateStr, direction],
+    () => evaluateDay(dateStr, direction, ROSCOFF_BATZ_CONFIG, undefined, activeLiveSurge),
+    [activeLiveSurge, dateStr, direction],
   );
 
   const isToday = dateStr === todayStr;
   const isPastDate = dateStr < todayStr;
-  const nextUpcoming = useMemo(
-    () => (isToday ? findNextCrossing(day.crossings, nowTsSec) : null),
-    [day.crossings, isToday, nowTsSec],
+  const currentOrNext = useMemo(
+    () =>
+      isToday
+        ? findActiveOrNextCrossing(day.crossings, nowTsSec, direction)
+        : { crossing: null, inTransit: false },
+    [day.crossings, direction, isToday, nowTsSec],
   );
+  const nextUpcoming = currentOrNext.crossing;
+  const inTransitId = currentOrNext.inTransit && currentOrNext.crossing ? currentOrNext.crossing.id : null;
 
   const firstActive = useMemo(
     () => day.crossings.find((c) => !c.cancelled) ?? null,
@@ -145,13 +264,20 @@ export function App() {
     return firstActive;
   }, [day.crossings, firstActive, isToday, manualSelectedId, nextUpcoming]);
 
-  // Explain suppressed Sunday / holiday first boat right inside the hero card!
+  const isSelectedInTransit = Boolean(activeCrossing && inTransitId && activeCrossing.id === inTransitId);
+
+  // Next active crossing right after the currently focused one (used when estacade is too late to walk)
+  const nextAfterCurrent = useMemo(() => {
+    if (!activeCrossing) return null;
+    const idx = day.crossings.findIndex((c) => c.id === activeCrossing.id);
+    if (idx === -1) return null;
+    return day.crossings.slice(idx + 1).find((c) => !c.cancelled) ?? null;
+  }, [activeCrossing, day.crossings]);
+
   const cancelledMorningNotice = useMemo(() => {
     const firstCancelled = day.crossings.find((c) => c.cancelled);
     if (!firstCancelled || !firstActive) return null;
-    // Show whenever viewing the first active boat of the day (or before it departs on Today)
-    const relevantNow =
-      !isToday || nowTsSec < firstActive.departure.ts;
+    const relevantNow = !isToday || nowTsSec < firstActive.departure.ts;
     if (!relevantNow) return null;
     const reasonWord = day.holidayName
       ? day.isSunday
@@ -161,18 +287,22 @@ export function App() {
     return `Pas de bateau à ${firstCancelled.departure.timeLabel} (${reasonWord}) · premier départ à ${firstActive.departure.timeLabel}`;
   }, [day.crossings, day.holidayName, day.isSunday, firstActive, isToday, nowTsSec]);
 
-  // Comparative advice: can the user avoid the estacade by taking a later boat?
   const advice = useMemo(() => {
     if (!day.inVerifiedPeriod || !activeCrossing) return null;
     const fromTs = isToday ? nowTsSec : activeCrossing.departure.ts;
     return getNoEstacadeAdvice(day.crossings, activeCrossing, fromTs);
   }, [activeCrossing, day.crossings, day.inVerifiedPeriod, isToday, nowTsSec]);
 
-  // Tomorrow preview when today's last boat has departed
   const tomorrowPreview = useMemo(() => {
     if (!isToday || !day.inVerifiedPeriod || nextUpcoming !== null) return null;
-    return getTomorrowFirstCrossing(dateStr, direction, ROSCOFF_BATZ_CONFIG);
-  }, [dateStr, day.inVerifiedPeriod, direction, isToday, nextUpcoming]);
+    return getTomorrowFirstCrossing(
+      dateStr,
+      direction,
+      ROSCOFF_BATZ_CONFIG,
+      undefined,
+      activeLiveSurge,
+    );
+  }, [activeLiveSurge, dateStr, day.inVerifiedPeriod, direction, isToday, nextUpcoming]);
 
   function handleChangeDirection(nextDir: Direction) {
     setDirection(nextDir);
@@ -199,6 +329,21 @@ export function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  function handleToggleMethodAndScroll(fromHeader: boolean) {
+    setShowMethod((prev) => {
+      const next = !prev;
+      if (next && fromHeader) {
+        window.requestAnimationFrame(() => {
+          document.getElementById('method-panel')?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        });
+      }
+      return next;
+    });
+  }
+
   async function handleShareLink() {
     const url = window.location.href;
     const title = `Estacade · ${
@@ -218,7 +363,57 @@ export function App() {
   }
 
   const tomorrowStr = addCalendarDays(todayStr, 1);
-  const isEveningFinished = isToday && day.inVerifiedPeriod && nextUpcoming === null && !manualSelectedId;
+  const isEveningFinished =
+    isToday && day.inVerifiedPeriod && nextUpcoming === null && !manualSelectedId;
+
+  // Honest masthead telemetry pill: never claims "Live" on cached/stale/offline data
+  const mastheadPill = useMemo(() => {
+    if (isToday && initial.overrideNowSec === null) {
+      if (effectiveLiveStatus === 'live' && activeLiveSurge) {
+        const hFull = activeLiveSurge.observedHeightMeters.toFixed(2).replace('.', ',');
+        const hShort = activeLiveSurge.observedHeightMeters.toFixed(1).replace('.', ',');
+        const surgeStr = formatSurgeCm(activeLiveSurge.surgeMeters);
+        return {
+          state: 'live' as const,
+          full: `Marégraphe live · ${hFull} m (${surgeStr})`,
+          compact: `Eau ${hShort} m`,
+        };
+      }
+      if (effectiveLiveStatus === 'stale' && activeLiveSurge) {
+        const tLabel = formatParisTime(activeLiveSurge.observedAtTs);
+        return {
+          state: 'stale' as const,
+          full: `Mesuré à ${tLabel}`,
+          compact: `Màj ${tLabel}`,
+        };
+      }
+      if (effectiveLiveStatus === 'loading') {
+        return {
+          state: 'loading' as const,
+          full: 'Marégraphe…',
+          compact: 'Marée…',
+        };
+      }
+      return {
+        state: 'offline' as const,
+        full: 'Hors ligne · marée calculée',
+        compact: 'Hors ligne',
+      };
+    }
+
+    return {
+      state: 'offline' as const,
+      full: day.periodLabel ?? 'Calcul local',
+      compact: day.periodShortLabel ?? 'Local',
+    };
+  }, [
+    activeLiveSurge,
+    day.periodLabel,
+    day.periodShortLabel,
+    effectiveLiveStatus,
+    initial.overrideNowSec,
+    isToday,
+  ]);
 
   return (
     <div className="app-shell" data-app-ready="true">
@@ -230,11 +425,16 @@ export function App() {
         <button
           type="button"
           className="season-pill"
+          data-live={mastheadPill.state}
           aria-expanded={showMethod}
           aria-controls="method-panel"
-          onClick={() => setShowMethod((v) => !v)}
+          onClick={() => handleToggleMethodAndScroll(true)}
         >
-          Horaires d’hiver
+          {(mastheadPill.state === 'live' || mastheadPill.state === 'stale') && (
+            <span className="live-dot" aria-hidden="true" />
+          )}
+          <span className="pill-label-full tnum">{mastheadPill.full}</span>
+          <span className="pill-label-compact tnum">{mastheadPill.compact}</span>
         </button>
       </header>
 
@@ -278,8 +478,8 @@ export function App() {
               Grande marée estimée (coef. ≈ {day.maxCoeff})
             </span>
             <span>
-              À basse mer par fort coefficient, la compagnie peut avancer, retarder ou annuler
-              certains départs.
+              Au-dessus du coefficient 100, certains départs de basse mer peuvent être avancés,
+              retardés ou annulés.
             </span>
           </div>
           <a
@@ -289,6 +489,21 @@ export function App() {
             rel="noopener noreferrer"
           >
             Compagnie
+            <ExternalLinkIcon />
+          </a>
+        </div>
+      )}
+
+      {day.isReferenceSchedule && day.referenceScheduleNote && (
+        <div className="reference-strip" role="status">
+          <span>{day.referenceScheduleNote}</span>
+          <a
+            className="inline-link"
+            href={ROSCOFF_BATZ_CONFIG.operator.officialScheduleUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Grille officielle
             <ExternalLinkIcon />
           </a>
         </div>
@@ -308,11 +523,11 @@ export function App() {
           <div className="slot-hero">
             <section className="hero-empty">
               <h2 className="hero-empty-title">
-                Horaires {formatOfMonthYearFrench(dateStr)} non encore disponibles
+                Horaires {formatOfMonthYearFrench(dateStr)} non disponibles
               </h2>
               <p className="hero-empty-text">
-                Estacade intègre actuellement les horaires d’hiver confirmés jusqu’au 31 mars 2027.
-                Les fenêtres Vieux Port / longue jetée restent néanmoins calculées pour cette date.
+                La courbe de marée et les fenêtres Vieux Port / longue jetée restent calculées pour
+                cette date. Consultez la compagnie pour les horaires de traversée.
               </p>
               <a
                 className="primary-btn"
@@ -342,9 +557,13 @@ export function App() {
               <HeroCrossing
                 crossing={activeCrossing}
                 isNextUpcoming={Boolean(nextUpcoming && activeCrossing.id === nextUpcoming.id)}
+                isInTransit={isSelectedInTransit}
                 isToday={isToday}
                 nowTsSec={nowTsSec}
                 cancelledMorningNotice={cancelledMorningNotice}
+                weather={isToday || dateStr === tomorrowStr ? activeWeather : null}
+                nextAfterCurrent={nextAfterCurrent}
+                onSelectNext={handleJumpToCrossing}
               />
             ) : (
               <section className="hero-empty">
@@ -356,6 +575,7 @@ export function App() {
                   >
                     <span className="tomorrow-preview-kicker">
                       Demain ({formatParisFrenchShortDate(tomorrowPreview.date)}) · premier départ
+                      {tomorrowPreview.isReferenceSchedule ? ' · horaire indicatif' : ''}
                     </span>
                     <div className="tomorrow-preview-line">
                       <span className="tomorrow-preview-time">
@@ -365,8 +585,8 @@ export function App() {
                         {tomorrowPreview.crossing.status === 'vieux-port'
                           ? 'Vieux Port prévu · sans longue jetée'
                           : tomorrowPreview.crossing.status === 'estacade'
-                            ? 'Longue jetée prévue (590 m · +10 min)'
-                            : 'Quai incertain'}
+                            ? 'Longue jetée prévue (590 m · ~10 min)'
+                            : 'Quai à vérifier'}
                       </span>
                     </div>
                   </div>
@@ -389,12 +609,15 @@ export function App() {
           <div className="slot-list">
             <SailingList
               crossings={day.crossings}
+              direction={direction}
               selectedId={activeCrossing?.id ?? null}
+              inTransitId={inTransitId}
               expandedId={expandedId}
               isToday={isToday}
               isPastDate={isPastDate}
               nowTsSec={nowTsSec}
               advice={advice}
+              weather={isToday || dateStr === tomorrowStr ? activeWeather : null}
               onSelectAndToggle={handleSelectAndToggleRow}
               onJumpToCrossing={handleJumpToCrossing}
             />
@@ -408,6 +631,7 @@ export function App() {
                 selectedId={activeCrossing?.id ?? null}
                 nowTsSec={nowTsSec}
                 isToday={isToday}
+                onSelectCrossing={handleJumpToCrossing}
               />
             </div>
           )}
@@ -435,13 +659,13 @@ export function App() {
             type="button"
             className="season-pill"
             aria-expanded={showMethod}
-            onClick={() => setShowMethod((v) => !v)}
+            onClick={() => handleToggleMethodAndScroll(false)}
           >
             {showMethod ? 'Masquer l’explication' : 'Comment est estimé le quai ?'}
           </button>
         </div>
 
-        {showMethod && <MethodDrawer />}
+        {showMethod && <MethodDrawer liveSurge={activeLiveSurge} liveStatus={effectiveLiveStatus} />}
       </footer>
     </div>
   );

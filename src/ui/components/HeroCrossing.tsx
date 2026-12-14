@@ -1,13 +1,22 @@
 import { ROSCOFF_BATZ_CONFIG } from '../../config/roscoff-batz';
-import type { EvaluatedCrossing } from '../../engine/types';
+import { getCrossingExposureNote } from '../../engine/live/weather';
+import { formatSurgeCm } from '../../engine/quay/evaluate';
+import type { EvaluatedCrossing, LiveWeatherSnapshot } from '../../engine/types';
 import { ExternalLinkIcon, StatusGlyph } from './Icons';
+
+/** Minimum minutes before departure still physically realistic to walk 590 m along the estacade. */
+const MIN_WALKABLE_ESTACADE_MIN = 8;
 
 interface HeroCrossingProps {
   crossing: EvaluatedCrossing;
   isNextUpcoming: boolean;
+  isInTransit: boolean;
   isToday: boolean;
   nowTsSec: number;
   cancelledMorningNotice: string | null;
+  weather: LiveWeatherSnapshot | null;
+  nextAfterCurrent: EvaluatedCrossing | null;
+  onSelectNext?: (crossing: EvaluatedCrossing) => void;
 }
 
 function formatDurationMinutes(totalMin: number): string {
@@ -20,18 +29,43 @@ function formatDurationMinutes(totalMin: number): string {
 function buildActionCountdown(
   crossing: EvaluatedCrossing,
   nowTsSec: number,
-): { label: string; urgent: boolean } {
+  isInTransit: boolean,
+): { label: string; urgent: boolean; tooLateForEstacade: boolean } {
+  if (isInTransit) {
+    const arrMin = Math.round((crossing.arrival.ts - nowTsSec) / 60);
+    if (arrMin <= 1) {
+      return { label: 'Accostage à Roscoff imminent', urgent: true, tooLateForEstacade: false };
+    }
+    return {
+      label: `Arrivée à Roscoff dans ${formatDurationMinutes(arrMin)}`,
+      urgent: false,
+      tooLateForEstacade: false,
+    };
+  }
+
   const depMin = Math.round((crossing.departure.ts - nowTsSec) / 60);
-  if (depMin < -1) return { label: 'Départ passé', urgent: false };
-  if (depMin <= 1) return { label: 'Départ imminent', urgent: true };
+  if (depMin < -1) return { label: 'Départ passé', urgent: false, tooLateForEstacade: false };
+  if (depMin <= 1) return { label: 'Départ imminent', urgent: true, tooLateForEstacade: false };
 
   // On Roscoff -> Batz, surface the ACTUAL time left before leaving/reaching the Vieux Port
   if (crossing.direction === 'roscoff-to-batz' && crossing.leaveOldPortByTs !== null) {
+    if (crossing.status === 'estacade' && depMin < MIN_WALKABLE_ESTACADE_MIN) {
+      return {
+        label: `Trop tard depuis le Vieux Port · départ dans ${formatDurationMinutes(depMin)}`,
+        urgent: true,
+        tooLateForEstacade: true,
+      };
+    }
+
     const actionMin = Math.round((crossing.leaveOldPortByTs - nowTsSec) / 60);
     if (actionMin <= 0) {
       return {
-        label: `Partez maintenant · bateau dans ${formatDurationMinutes(depMin)}`,
+        label:
+          crossing.status === 'limite' && depMin < MIN_WALKABLE_ESTACADE_MIN
+            ? `Juste pour la jetée · départ dans ${formatDurationMinutes(depMin)}`
+            : `Partez maintenant · bateau dans ${formatDurationMinutes(depMin)}`,
         urgent: true,
+        tooLateForEstacade: false,
       };
     }
     if (actionMin <= 45) {
@@ -45,38 +79,51 @@ function buildActionCountdown(
       return {
         label: `${verb} ${formatDurationMinutes(val)}`,
         urgent: crossing.status !== 'vieux-port' && actionMin <= 15,
+        tooLateForEstacade: false,
       };
     }
   }
 
-  return { label: `Départ dans ${formatDurationMinutes(depMin)}`, urgent: false };
+  return {
+    label: `Départ dans ${formatDurationMinutes(depMin)}`,
+    urgent: false,
+    tooLateForEstacade: false,
+  };
 }
 
 export function HeroCrossing({
   crossing,
   isNextUpcoming,
+  isInTransit,
   isToday,
   nowTsSec,
   cancelledMorningNotice,
+  weather,
+  nextAfterCurrent,
+  onSelectNext,
 }: HeroCrossingProps) {
   const isFromRoscoff = crossing.direction === 'roscoff-to-batz';
 
-  const kicker = isNextUpcoming ? 'Prochain bateau' : 'Traversée sélectionnée';
-  const countdown = isToday ? buildActionCountdown(crossing, nowTsSec) : null;
+  const kicker = isInTransit
+    ? 'Traversée en cours'
+    : isNextUpcoming
+      ? 'Prochain bateau'
+      : 'Traversée sélectionnée';
+  const countdown = isToday ? buildActionCountdown(crossing, nowTsSec, isInTransit) : null;
 
   const verdictTitle =
     crossing.status === 'vieux-port'
       ? 'Vieux Port'
       : crossing.status === 'estacade'
         ? 'Longue jetée (estacade)'
-        : 'Quai incertain';
+        : 'Quai à vérifier';
 
   const walkTag =
     crossing.status === 'vieux-port'
       ? 'Sans longue jetée'
       : crossing.status === 'estacade'
         ? '590 m · ~10 min à pied'
-        : '0 ou 10 min de marche';
+        : 'Prévoyez +10 min';
 
   const vieuxPortArrivalLabel =
     crossing.vieuxPortArrivalMinLabel && crossing.vieuxPortArrivalMaxLabel
@@ -88,7 +135,15 @@ export function HeroCrossing({
   const mapUrl =
     crossing.status === 'vieux-port'
       ? ROSCOFF_BATZ_CONFIG.mapsUrl.vieuxPort
-      : ROSCOFF_BATZ_CONFIG.mapsUrl.estacade;
+      : crossing.status === 'estacade'
+        ? ROSCOFF_BATZ_CONFIG.mapsUrl.estacade
+        : ROSCOFF_BATZ_CONFIG.mapsUrl.junction;
+
+  const mapLabel = crossing.status === 'limite' ? 'Plan (pied des quais)' : 'Plan du quai';
+
+  const exposureNote = getCrossingExposureNote(weather, crossing.roscoffEvalTs, crossing.status);
+  const showSurgeTip =
+    crossing.isLiveSurgeApplied && Math.abs(crossing.appliedSurgeMeters) >= 0.05;
 
   return (
     <section
@@ -137,12 +192,29 @@ export function HeroCrossing({
 
         <div className="hero-action-box">
           {isFromRoscoff ? (
-            crossing.status === 'vieux-port' ? (
+            countdown?.tooLateForEstacade ? (
+              <>
+                <span className="hero-action-lead">
+                  Trop court pour marcher les 590 m depuis le Vieux Port
+                </span>
+                Il faut environ 10 min à pied jusqu’au bout de la jetée (sauf si vous êtes déjà sur
+                la passerelle).
+                {nextAfterCurrent && onSelectNext && (
+                  <button
+                    type="button"
+                    className="hero-next-link"
+                    onClick={() => onSelectNext(nextAfterCurrent)}
+                  >
+                    Voir le bateau suivant ({nextAfterCurrent.departure.timeLabel})
+                  </button>
+                )}
+              </>
+            ) : crossing.status === 'vieux-port' ? (
               <>
                 <span className="hero-action-lead">
                   Présentez-vous au Vieux Port vers <strong>{crossing.leaveOldPortByLabel}</strong>
                 </span>
-                Embarquement direct au Quai Neuf, pas de longue jetée à marcher.
+                Embarquement direct au Vieux Port (Quai Neuf), sans longue jetée à marcher.
               </>
             ) : crossing.status === 'estacade' ? (
               <>
@@ -157,8 +229,8 @@ export function HeroCrossing({
                 <span className="hero-action-lead">
                   Soyez au Vieux Port à <strong>{crossing.leaveOldPortByLabel}</strong>
                 </span>
-                Marée proche de la bascule : prévoyez la marge pour rejoindre la longue jetée si
-                besoin (vérifiez sur place).
+                Marée proche du changement de quai : prévoyez la marge, on voit depuis le pied du
+                Vieux Port où la vedette accoste.
               </>
             )
           ) : crossing.status === 'vieux-port' ? (
@@ -179,14 +251,21 @@ export function HeroCrossing({
           ) : (
             <>
               <span className="hero-action-lead">
-                Débarquement incertain vers <strong>{crossing.arrival.timeLabel}</strong>
+                Quai proche du changement vers <strong>{crossing.arrival.timeLabel}</strong>
               </span>
               Arrivée au Vieux Port entre{' '}
               <strong className="mono">
                 {crossing.vieuxPortArrivalMinLabel} et {crossing.vieuxPortArrivalMaxLabel}
-              </strong>{' '}
-              selon le quai utilisé.
+              </strong>
+              .{' '}
+              {crossing.turnaroundCoupledNote ?? 'Le quai se confirme en approche de Roscoff.'}
             </>
+          )}
+
+          {exposureNote && (
+            <span className="hero-exposure-line" data-severity={exposureNote.severity}>
+              {exposureNote.text}
+            </span>
           )}
         </div>
       </div>
@@ -194,7 +273,7 @@ export function HeroCrossing({
       <div className="hero-practical">
         <div className="hero-practical-links">
           <a className="inline-link" href={mapUrl} target="_blank" rel="noopener noreferrer">
-            Plan du quai
+            {mapLabel}
             <ExternalLinkIcon />
           </a>
           <a
@@ -203,13 +282,17 @@ export function HeroCrossing({
             target="_blank"
             rel="noopener noreferrer"
           >
-            Quai estimé · Compagnie
+            Compagnie
             <ExternalLinkIcon />
           </a>
         </div>
-        {isFromRoscoff && crossing.status !== 'vieux-port' && (
+        {isFromRoscoff && crossing.status !== 'vieux-port' ? (
           <span className="ticket-tip">Billet avant de marcher · pas de CB à bord</span>
-        )}
+        ) : showSurgeTip ? (
+          <span className="ticket-tip tnum">
+            Hauteur ajustée en direct ({formatSurgeCm(crossing.appliedSurgeMeters)})
+          </span>
+        ) : null}
       </div>
     </section>
   );

@@ -1,37 +1,57 @@
 import harmonics from '../../config/roscoff-harmonics.json';
 import { ROSCOFF_BATZ_CONFIG } from '../../config/roscoff-batz';
+import { formatSurgeCm } from '../../engine/quay/evaluate';
+import { formatParisTime } from '../../engine/time/paris';
+import type { LiveFeedStatus, LiveSurgeObservation } from '../../engine/types';
+import { ExternalLinkIcon } from './Icons';
 
-export function MethodDrawer() {
+interface MethodDrawerProps {
+  liveSurge: LiveSurgeObservation | null;
+  liveStatus: LiveFeedStatus;
+}
+
+export function MethodDrawer({ liveSurge, liveStatus }: MethodDrawerProps) {
   const v = harmonics.fit.validation;
   const c = harmonics.coefficientModel;
 
   return (
     <div className="method-panel" id="method-panel">
-      <h3>Comment est calculé le quai ? (v1 bêta)</h3>
+      <h3>Comment Estacade estime le quai (v2)</h3>
       <p>
-        <strong>Règle actuelle :</strong> Vieux Port (Quai Neuf) dans la fenêtre{' '}
-        <strong>PM ± 3 h</strong>, et bout de l’estacade (590 m, +10 min à pied) en dehors. Une{' '}
-        <strong>zone limite de ± 20 min</strong> encadre chaque bascule pour absorber l’imprécision
-        d’étale, la surcote atmosphérique d’hiver et la décision du patron. Dans le sens{' '}
-        <strong>Île de Batz → Roscoff</strong>, la marée est évaluée à l’heure d’arrivée estimée
-        (départ + 15 min).
+        <strong>Seuil en hauteur d’eau réelle (~5,2 m) :</strong> l’accès au Vieux Port (Quai Neuf)
+        dépend avant tout de la hauteur d’eau disponible et non seulement de l’horloge. Le
+        changement de quai autour de 5 m à 5,2 m au-dessus du zéro hydrographique (documenté par la
+        Région Bretagne et testé sur 799 traversées officielles des Vedettes : 681 décisions sans
+        erreur et 118 cas prudemment classés « à vérifier ») intègre automatiquement le coefficient
+        (morte-eau vs vive-eau) et l’asymétrie flot/jusant à Roscoff.
       </p>
       <p>
-        <strong>Calibration terrain en cours :</strong> chaque signalement embarque l’écart à la
-        pleine mer et la hauteur d’eau prédite <em>h(t)</em> afin de vérifier si la vraie bascule
-        au Quai Neuf est strictement horaire ou liée à une hauteur d’eau (qui varie légèrement
-        entre flot et jusant : en moyenne +30 cm à PM + 3 h par rapport à PM − 3 h).
+        <strong>Prudence asymétrique :</strong> rater un bateau coûte bien plus cher que prévoir
+        10 min de marge. Estacade n’annonce <strong>Vieux Port</strong> que lorsque la probabilité
+        dépasse 95 % ; autour du changement de quai, l’application signale <strong>À vérifier</strong>{' '}
+        et conseille la marge de sécurité. Pour un retour <strong>Île de Batz → Roscoff</strong>,
+        elle vérifie aussi si le départ retour suivant change de quai dans les 50 minutes.
+      </p>
+      <p>
+        <strong>Marégraphe SHOM en direct :</strong> quand vous avez du réseau, Estacade lit la
+        hauteur réelle mesurée au marégraphe de Roscoff (station REFMAR n°54, médiane sur au moins
+        3 mesures récentes) pour corriger la surcote ou décote liée au vent et à la pression. Hors
+        réseau, le calcul astronomique local reste 100 % autonome.
       </p>
 
       <div className="method-stats">
         <div className="metric-box">
-          <span className="metric-label">Source marées</span>
-          <span className="metric-value">SHOM REFMAR n°54</span>
+          <span className="metric-label">Marégraphe Roscoff (n°54)</span>
+          <span className="metric-value">
+            {liveSurge && (liveStatus === 'live' || liveStatus === 'stale')
+              ? `${liveSurge.observedHeightMeters.toFixed(2).replace('.', ',')} m (${formatSurgeCm(liveSurge.surgeMeters)}) · ${formatParisTime(liveSurge.observedAtTs)}`
+              : 'Mode astronomique local'}
+          </span>
         </div>
         <div className="metric-box">
-          <span className="metric-label">Ajustement harmonique</span>
+          <span className="metric-label">Modèle harmonique</span>
           <span className="metric-value">
-            {harmonics.fit.constituentCount} ondes · 5 ans (2021–2025)
+            {harmonics.fit.constituentCount} ondes · 5 ans SHOM (2021–2025)
           </span>
         </div>
         <div className="metric-box">
@@ -48,16 +68,40 @@ export function MethodDrawer() {
       </div>
 
       <p>
-        <strong>Grille horaires :</strong> période d’hiver officielle du{' '}
-        <strong>15 octobre 2026 au 31 mars 2027</strong> (source :{' '}
-        {ROSCOFF_BATZ_CONFIG.operator.name}). Les départs de 07h45 (Batz) et 08h30 (Roscoff) sont
-        annulés les dimanches et jours fériés français (dont Noël, Jour de l’An et Lundi de
-        Pâques). Tous les horaires sont forcés en heure de Paris (CET/CEST).
+        <strong>Horaires :</strong> grille d’hiver officielle confirmée du{' '}
+        <strong>15 octobre 2026 au 31 mars 2027</strong> (les départs de 07h45 de Batz et 08h30 de
+        Roscoff sont annulés les dimanches et jours fériés). D’avril à décembre 2027, les horaires
+        affichés reprennent à titre indicatif le dépliant officiel 2026. Tous les horaires sont
+        affichés en heure de Paris (CET/CEST).
       </p>
+
       <p>
-        <strong>Données ouvertes :</strong> hauteurs d’eau calculées localement à partir des
-        observations validées du marégraphe de Roscoff (SHOM / RONIM, Licence Ouverte Etalab 2.0).
-        Aucune donnée personnelle ni aucun cookie de suivi.
+        <strong>Voir la position AIS en direct (liens externes) :</strong> deux vedettes de la
+        flotte d’hiver émettent leur position AIS publique :{' '}
+        {ROSCOFF_BATZ_CONFIG.liveSources.aisVessels.map((vessel, i) => (
+          <span key={vessel.mmsi}>
+            {i > 0 ? ' · ' : ''}
+            <a
+              className="inline-link"
+              href={vessel.url}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {vessel.name}
+              <ExternalLinkIcon />
+            </a>
+          </span>
+        ))}
+        . En cas de grande marée (coef. ≥ 100) ou de coup de vent, vérifiez auprès des{' '}
+        {ROSCOFF_BATZ_CONFIG.operator.name} ({ROSCOFF_BATZ_CONFIG.operator.phone}).
+      </p>
+
+      <p>
+        <strong>Astuce téléphone :</strong> ajoutez Estacade à votre écran d’accueil (Partager →
+        Sur l’écran d’accueil) : polices, horaires et marées sont stockés localement et s’ouvrent
+        instantanément même sans réseau sur la jetée ou sur le bateau. Données ouvertes SHOM / RONIM
+        (Licence Ouverte Etalab 2.0) et vent Météo-France AROME HD via Open-Meteo. Aucun cookie,
+        aucun pistage ni police tierce externe.
       </p>
     </div>
   );

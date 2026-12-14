@@ -38,7 +38,7 @@
   --est-border: #dba588;
   --est-track: #bc5a2b;
 
-  /* Semantic 3 — Quai incertain (maritime signal ochre) */
+  /* Semantic 3 — Quai à vérifier (maritime signal ochre) */
   --lim-bar: #b26e09;
   --lim-fg: #754500;
   --lim-bg: #faf0d7;
@@ -50,6 +50,21 @@
   --alert-fg: #851b1b;
   --alert-bg: #fbe9e9;
   --alert-border: #df9e9e;
+
+  /* Semantic 5 — Live SHOM telemetry (calm maritime sea-green) */
+  --live-dot: #0e6f56;
+  --live-fg: #0b5743;
+  --live-bg: #e1f2ec;
+  --live-border: #8ec7b5;
+
+  /* Nautical SVG Tide Chart tokens (strictly bound via CSS classes, zero inline hex) */
+  --chart-water-vp: #cde5ed;
+  --chart-water-est: #f3dfd3;
+  --chart-band-lim: #f5e6c3;
+  --chart-grid: #e3ddd1;
+  --chart-threshold: #754500;
+  --chart-curve: #0c5872;
+  --chart-astro-ref: #8f8779;
 
   /* Focus ring */
   --focus-ring: #0c5872;
